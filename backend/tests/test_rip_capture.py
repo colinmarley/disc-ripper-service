@@ -553,15 +553,15 @@ async def test_manifest_exists_before_any_file_is_moved(make_job):
     job_id = make_job(status="queued", title="Ordered Delivery", year=2001, mkv_title_indices=[0])
     title_dir = Path(settings.ingest_root) / "Ordered Delivery (2001)"
     seen: dict = {}
-    real_move = __import__("shutil").move
+    from services.job_manager import _move_into as real_move
 
-    def _checking_move(src, dst):
+    def _checking_move(src, dst, *args):
         on_disk = json.loads((title_dir / f"_rip_manifest.{job_id[:8]}.json").read_text(encoding="utf-8"))
         seen["status"] = on_disk["status"]
         seen["dest_path"] = on_disk["titles"][0]["dest_path"]
-        return real_move(src, dst)
+        return real_move(src, dst, *args)
 
-    with patch("services.job_manager.shutil.move", new=_checking_move):
+    with patch("services.job_manager._move_into", new=_checking_move):
         await _rip_and_deliver(job_id, {0: {"files": ["a.mkv"]}})
 
     assert seen["status"] == "delivering"

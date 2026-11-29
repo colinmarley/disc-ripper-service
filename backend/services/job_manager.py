@@ -12,9 +12,10 @@ import asyncio
 import os
 import re
 import shutil
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
@@ -181,7 +182,58 @@ def _names_in(folder: Path) -> set[str]:
         return set()
 
 
-def _deliver_file(src: Path, dest: Path) -> None:
+class JobCancelled(Exception):
+    """The user cancelled the job; raised at the next safe point."""
+
+
+_COPY_CHUNK = 8 * 1024 * 1024
+
+
+def _try_rename(src: Path, dest: Path) -> bool:
+    """Rename when both paths are on one filesystem; False when they are not."""
+    try:
+        os.rename(src, dest)
+        return True
+    except OSError:
+        return False
+
+
+def _move_into(src: Path, tmp: Path, on_bytes: Callable[[int], None], cancel: Optional[threading.Event]) -> bool:
+    """Put ``src``'s content at ``tmp``. A rename when it can be (True: ``src``
+    is gone); otherwise a chunked copy (False: ``src`` is still there) that
+    stops between chunks when ``cancel`` is set, removing what it wrote."""
+    if cancel is not None and cancel.is_set():
+        raise JobCancelled()
+    size = src.stat().st_size
+    if _try_rename(src, tmp):
+        on_bytes(size)
+        return True
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            while chunk := fin.read(_COPY_CHUNK):
+                if cancel is not None and cancel.is_set():
+                    raise JobCancelled()
+                fout.write(chunk)
+                on_bytes(len(chunk))
+        try:
+            shutil.copystat(src, tmp)
+        except OSError:
+            pass  # times/permissions are not worth failing a delivery over
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return False
+
+
+def _deliver_file(
+    src: Path,
+    dest: Path,
+    on_bytes: Optional[Callable[[int], None]] = None,
+    cancel: Optional[threading.Event] = None,
+) -> None:
     """Move ``src`` to ``dest`` under a fresh temporary name, then rename it.
 
     On the CIFS share, a name another machine moved away can stay in the
@@ -189,15 +241,27 @@ def _deliver_file(src: Path, dest: Path) -> None:
     EINVAL, while a rename onto it works and clears the stale entry. Writing
     to a name no one has used, then renaming, also means the watcher never
     sees a half-copied ``.mkv``.
+
+    Blocking: run it in a worker thread. ``on_bytes`` is told how many bytes
+    have moved; a set ``cancel`` stops a copy between chunks (``JobCancelled``)
+    and leaves ``src`` where it was and nothing at ``dest``.
     """
     tmp = dest.with_name(f".{dest.stem}.{uuid4().hex[:8]}.partial")
-    shutil.move(str(src), str(tmp))
+    renamed = _move_into(src, tmp, on_bytes or (lambda _n: None), cancel)
     try:
         os.replace(tmp, dest)
     except OSError:
         # Put the file back so a retry still has it.
-        shutil.move(str(tmp), str(src))
+        if renamed:
+            os.rename(tmp, src)
+        else:
+            tmp.unlink(missing_ok=True)
         raise
+    if not renamed:
+        try:
+            src.unlink()
+        except OSError:
+            pass  # the copy is in place; the rip dir is removed after delivery
 
 
 def _unique_dest_name(dest_dir: Path, name: str, taken: set[str]) -> str:
@@ -800,7 +864,9 @@ class JobManager:
         for row in ripped:
             src_path, dest_file = Path(row.rip_path), planned[row.id]
             await log(f"[deliver] Moving {src_path.name} → {dest_file.name}")
-            _deliver_file(src_path, dest_file)
+            # A multi-GB copy to the share must not stall the event loop
+            # (health checks, progress polling, cancel requests).
+            await asyncio.to_thread(_deliver_file, src_path, dest_file)
             self._update_rip_title(row.id, status="delivered")
             delivered.append(str(dest_file))
 
