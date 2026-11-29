@@ -411,6 +411,8 @@ class JobManager:
         self._new_job_event = asyncio.Event()
         self._active_proc: Optional[asyncio.subprocess.Process] = None
         self._active_job_id: Optional[str] = None
+        # Set by cancel_job for the active job; read by the delivery thread.
+        self._cancel_requested = threading.Event()
         self._log_subscribers: dict[str, list[asyncio.Queue]] = {}
         self._last_written_progress: dict[str, float] = {}
 
@@ -493,6 +495,9 @@ class JobManager:
             return len(stale)
 
     def cancel_job(self, job_id: str) -> bool:
+        if self._active_job_id == job_id:
+            # Stops a delivery between files, or within a copy between chunks.
+            self._cancel_requested.set()
         if self._active_job_id == job_id and self._active_proc:
             try:
                 self._active_proc.terminate()
@@ -545,6 +550,7 @@ class JobManager:
 
     async def _process_job(self, job_id: str):
         self._active_job_id = job_id
+        self._cancel_requested = threading.Event()
 
         # Open full log file for this job
         log_dir = Path(settings.logs_root)
@@ -566,7 +572,7 @@ class JobManager:
         try:
             await self._run_rip(job_id, log)
             await self._run_deliver(job_id, log)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, JobCancelled):
             self._set_status(job_id, "cancelled")
             self._write_terminal_manifest(job_id, "cancelled")
         except Exception as exc:
@@ -818,7 +824,18 @@ class JobManager:
         await log(f"[crop] {path.name} done")
         return letterbox_service.describe(crop, width, height, interlaced)
 
+    def _cancel_event(self, job_id: str) -> threading.Event:
+        return self._cancel_requested if self._active_job_id == job_id else threading.Event()
+
+    def _cancel_wanted(self, job_id: str, cancel: threading.Event) -> bool:
+        return cancel.is_set() or self._job_status(job_id) == "cancelled"
+
     async def _run_deliver(self, job_id: str, log):
+        cancel = self._cancel_event(job_id)
+        # A cancel that arrived after the last title (while it was hashed or
+        # cropped) must not be overwritten by "delivering".
+        if self._cancel_wanted(job_id, cancel):
+            raise JobCancelled()
         job = self._set_status(job_id, "delivering")
         title_dir = Path(settings.ingest_root) / _ingest_folder_name(job)
         dest_dir = title_dir
@@ -863,12 +880,25 @@ class JobManager:
         delivered = []
         for row in ripped:
             src_path, dest_file = Path(row.rip_path), planned[row.id]
-            await log(f"[deliver] Moving {src_path.name} → {dest_file.name}")
-            # A multi-GB copy to the share must not stall the event loop
-            # (health checks, progress polling, cancel requests).
-            await asyncio.to_thread(_deliver_file, src_path, dest_file)
+            try:
+                # Safe point: between files.
+                if self._cancel_wanted(job_id, cancel):
+                    raise JobCancelled()
+                await log(f"[deliver] Moving {src_path.name} → {dest_file.name}")
+                # A multi-GB copy to the share must not stall the event loop
+                # (health checks, progress polling, cancel requests). A cancel
+                # stops a copy between chunks and leaves nothing at dest_file.
+                await asyncio.to_thread(_deliver_file, src_path, dest_file, None, cancel)
+            except JobCancelled:
+                await self._record_cancelled_delivery(
+                    job_id, delivered, len(ripped), catalog_disc, title_dir, log
+                )
+                raise
             self._update_rip_title(row.id, status="delivered")
             delivered.append(str(dest_file))
+
+        if self._cancel_wanted(job_id, cancel):
+            await log("[deliver] Cancel arrived after every file was delivered; finishing the job")
 
         # Clean up rip dir
         try:
@@ -898,6 +928,24 @@ class JobManager:
 
         self._set_status(job_id, "done")
         await log(f"[deliver] Job complete. {len(delivered)} file(s) delivered.")
+
+    async def _record_cancelled_delivery(
+        self, job_id: str, delivered: list[str], total: int,
+        catalog_disc: Optional[dict], title_dir: Path, log,
+    ) -> None:
+        """Record what a cancelled delivery left where: delivered files stay in
+        the ingest folder, the others stay in the rip dir."""
+        self._update_field(job_id, output_paths=delivered)
+        await log(
+            f"[deliver] Cancelled: {len(delivered)} of {total} file(s) were delivered; "
+            "the rest are still in the rip folder"
+        )
+        try:
+            self._write_manifest(job_id, "cancelled", catalog_disc, str(title_dir))
+            if delivered:
+                await self.sync_library(job_id)
+        except Exception as exc:  # never mask the cancel itself
+            logger.warning("cancelled_delivery_record_failed", job_id=job_id, error=str(exc))
 
     # ------------------------------------------------------------------
     # Manifest

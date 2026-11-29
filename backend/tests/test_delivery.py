@@ -66,6 +66,82 @@ def test_failed_final_rename_after_a_copy_keeps_the_source(tmp_path, monkeypatch
     assert list(dest.parent.iterdir()) == []
 
 
+# ── P2: cancelling during delivery ─────────────────────────────────────────
+
+def _ingest_mkvs(job_id: str) -> list[str]:
+    """Every file in the job's ingest folder except its manifest."""
+    folder = Path(jm.settings.ingest_root) / jm._ingest_folder_name(_job(job_id))
+    return sorted(p.name for p in folder.iterdir() if not p.name.startswith("_rip_manifest"))
+
+
+async def _process(job_id: str, behaviour: dict):
+    p1, p2, p3 = _catalog_patches()
+    with p1, p2, p3, patch("services.job_manager.asyncio.create_subprocess_exec", new=fake_makemkv(behaviour)):
+        await job_manager._process_job(job_id)
+
+
+@pytest.mark.asyncio
+async def test_cancel_within_a_copy_stops_it_and_leaves_no_file(make_job, monkeypatch):
+    job_id = make_job(status="queued", title="Cancel Mid Copy", year=2012, mkv_title_indices=[0, 1])
+    monkeypatch.setattr(jm, "_try_rename", lambda s, d: False)  # the share is another filesystem
+    monkeypatch.setattr(jm, "_COPY_CHUNK", 4)
+    real_move = jm._move_into
+
+    def _move(src, tmp, on_bytes, cancel):
+        def _bytes(n):
+            on_bytes(n)
+            job_manager.cancel_job(job_id)  # the user presses stop mid-copy
+        return real_move(src, tmp, _bytes, cancel)
+
+    monkeypatch.setattr(jm, "_move_into", _move)
+    await _process(job_id, {0: {"files": ["a.mkv"]}, 1: {"files": ["b.mkv"]}})
+
+    job = _job(job_id)
+    assert job.status == "cancelled"
+    assert job.output_paths == []
+    assert _ingest_mkvs(job_id) == []  # no .partial, nothing at a final name
+    assert sorted(p.name for p in Path(job.rip_dir).glob("*.mkv")) == ["rip_0001.mkv", "rip_0002.mkv"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_between_files_keeps_what_was_delivered(make_job, monkeypatch):
+    import json
+    job_id = make_job(status="queued", title="Cancel Between", year=2013,
+                      mkv_title_indices=[0, 1], title_content_types={"1": "trailer"})
+    real_deliver = jm._deliver_file
+    calls = []
+
+    def _deliver(src, dest, *args):
+        calls.append(dest)
+        real_deliver(src, dest, *args)
+        job_manager.cancel_job(job_id)
+
+    monkeypatch.setattr(jm, "_deliver_file", _deliver)
+    await _process(job_id, {0: {"files": ["a.mkv"]}, 1: {"files": ["b.mkv"]}})
+
+    job = _job(job_id)
+    assert job.status == "cancelled"
+    assert len(calls) == 1
+    assert _ingest_mkvs(job_id) == ["Cancel Between (2013).mkv"]
+    assert [Path(p).name for p in job.output_paths] == ["Cancel Between (2013).mkv"]
+    manifest = json.loads(
+        (Path(calls[0]).parent / f"_rip_manifest.{job_id[:8]}.json").read_text(encoding="utf-8")
+    )
+    assert manifest["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_the_last_title_is_not_overwritten_by_delivery(make_job):
+    """The last title is being hashed/cropped when stop is pressed."""
+    job_id = make_job(status="queued", title="Late Cancel", year=2014, mkv_title_indices=[0])
+    await _rip(job_id, {0: {"files": ["a.mkv"]}})
+    job_manager.cancel_job(job_id)
+    with pytest.raises(jm.JobCancelled):
+        await job_manager._run_deliver(job_id, _null_log)
+    assert _job(job_id).status == "cancelled"
+    assert _job(job_id).output_paths == []
+
+
 # ── P3: the event loop stays responsive during a slow move ─────────────────
 
 @pytest.mark.asyncio
