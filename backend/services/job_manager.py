@@ -201,6 +201,52 @@ def _delivery_progress(moved: int, total: int) -> float:
     return RIP_PROGRESS_END + (_DELIVERY_PROGRESS_END - RIP_PROGRESS_END) * fraction
 
 
+_GB = 1024 ** 3
+
+
+def _gb(n: float) -> str:
+    return f"{n / _GB:.1f} GB"
+
+
+def _free_bytes(path: Path) -> Optional[int]:
+    """Free space at ``path`` (or its nearest existing parent); None if unknown."""
+    path = Path(path)
+    while not path.exists() and path.parent != path:
+        path = path.parent
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def _same_filesystem(a: Path, b: Path) -> bool:
+    b = Path(b)
+    while not b.exists() and b.parent != b:
+        b = b.parent
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def _with_margin(n: int) -> int:
+    return int(n * (1 + max(settings.free_space_margin_percent, 0) / 100))
+
+
+def _rip_space_needed(job: RipJob, scan: Optional[DiscScan]) -> tuple[int, str]:
+    """Bytes the rip needs free, and how that was worked out."""
+    sizes = {
+        t.get("index"): t.get("file_size_bytes") or 0
+        for t in ((scan.parsed or {}).get("titles") or [])
+    } if scan is not None else {}
+    selected = [sizes.get(i, 0) for i in job.mkv_title_indices]
+    if selected and all(selected):
+        return _with_margin(sum(selected)), "the selected titles' sizes plus margin"
+    min_gb = settings.rip_min_free_gb_bluray if job.disc_type == "bluray" else settings.rip_min_free_gb_dvd
+    disc = "Blu-ray" if job.disc_type == "bluray" else "DVD"
+    return max(int(min_gb * _GB), _with_margin(sum(selected))), f"the minimum for a {disc}"
+
+
 def _file_size(path: Path) -> int:
     try:
         return path.stat().st_size
@@ -645,6 +691,18 @@ class JobManager:
         if minlength:
             await log(f"[rip] Scan included short titles: ripping with {minlength[0]}")
 
+        need, basis = _rip_space_needed(job, duration_scan)
+        free = _free_bytes(Path(rip_dir))
+        if free is None:
+            await log("[warn] Could not read the free space of the rips folder; ripping anyway")
+        elif free < need:
+            raise RuntimeError(
+                f"Not enough free space to rip: about {_gb(need)} needed in the rips folder "
+                f"({basis}), {_gb(free)} free."
+            )
+        else:
+            await log(f"[rip] Free space: {_gb(free)} (about {_gb(need)} needed)")
+
         total = len(job.mkv_title_indices)
         ripped_count = 0
         failed: list[str] = []
@@ -864,7 +922,6 @@ class JobManager:
         if job.media_type == "show" and job.season is not None:
             dest_dir = dest_dir / f"Season {job.season:02d}"
 
-        dest_dir.mkdir(parents=True, exist_ok=True)
         await log(f"[deliver] Destination: {dest_dir}")
 
         rows = self._rip_titles(job_id)
@@ -880,6 +937,20 @@ class JobManager:
             rows = self._rip_titles(job_id)
 
         ripped = [r for r in rows if r.status == "ripped" and r.rip_path]
+        sizes = {row.id: _file_size(Path(row.rip_path)) for row in ripped}
+        total_bytes = sum(sizes.values())
+
+        # Fail before anything is written to the share if the files cannot fit.
+        if ripped and not _same_filesystem(Path(ripped[0].rip_path).parent, dest_dir):
+            need = _with_margin(total_bytes)
+            free = _free_bytes(dest_dir)
+            if free is not None and free < need:
+                raise RuntimeError(
+                    f"Not enough free space in the ingest folder: about {_gb(need)} needed for "
+                    f"{len(ripped)} file(s), {_gb(free)} free."
+                )
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
         planned = self._plan_destinations(job, ripped, dest_dir)
         for row in ripped:
             self._update_rip_title(row.id, dest_path=str(planned[row.id]))
@@ -899,8 +970,6 @@ class JobManager:
         else:
             await log("[deliver] my-media-manager did not take the rip record yet — will retry after delivery")
 
-        sizes = {row.id: _file_size(Path(row.rip_path)) for row in ripped}
-        total_bytes = sum(sizes.values())
         moved_before = 0
         self._set_progress(job_id, RIP_PROGRESS_END, force=True)
 
