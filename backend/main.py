@@ -76,6 +76,10 @@ async def lifespan(app: FastAPI):
     recovered = job_manager.recover_stale_jobs()
     if recovered:
         logger.warning("stale_jobs_recovered", count=recovered)
+    queued = len(job_manager.list_jobs(status="queued"))
+    if queued:
+        logger.info("queued_jobs_resumed", count=queued)
+    # The worker drains jobs still queued from before the restart, in order.
     worker = asyncio.create_task(job_manager.run_worker())
     sync_worker = asyncio.create_task(job_manager.run_sync_worker())
     yield

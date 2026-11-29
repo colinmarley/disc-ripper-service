@@ -5,16 +5,17 @@ Each job goes through: queued → ripping → delivering → done | failed | can
 
 Jobs run sequentially in a background asyncio task. A single asyncio.Event
 is used to signal when a new job is enqueued so the worker loop wakes up
-without polling.
+without polling; on startup the worker first drains the jobs still queued.
 """
 
 import asyncio
 import os
 import re
 import shutil
+import threading
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
@@ -34,18 +35,50 @@ logger = get_logger(__name__)
 
 
 def _safe_name(s: str) -> str:
-    return re.sub(r'[^\w\s\-\.]', '', s).strip().replace(' ', '_')
+    """Rip-dir folder name: word characters only, no leading dots (so '..' is empty)."""
+    return re.sub(r'[^\w\s\-\.]', '', s).strip().replace(' ', '_').lstrip('.')
 
 
-def _safe_title(s: str) -> str:
-    """Sanitize a title for use in a filename, keeping spaces (for readability)."""
-    return re.sub(r'[/\\:*?"<>|\x00-\x1f]', '', s).strip()
+# Characters that cannot appear in a file or folder name on the ingest share
+# (SMB/Windows rules, a superset of the Linux ones) plus control characters.
+_ILLEGAL_IN_NAME = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]')
+
+IMDB_ID_RE = re.compile(r"^tt\d+$")
+
+
+def _safe_title(s: Optional[str]) -> str:
+    """Make text safe to use inside one file or folder name, keeping spaces.
+
+    The one helper for every title, show, episode or custom name that ends up
+    in a path. It removes path separators and other characters illegal in a
+    name, then leading dots (so '..' cannot climb a level and a name never
+    turns into a hidden file the library would skip). A name that is already
+    valid comes back unchanged.
+    """
+    return _ILLEGAL_IN_NAME.sub("", str(s or "")).strip().lstrip(".").strip()
+
+
+def _title_part(title: Optional[str]) -> str:
+    return _safe_title(title) or "Untitled"
+
+
+def path_name_problems(data: dict) -> list[str]:
+    """What in a job request cannot be turned into a file name. Checked when
+    the job is submitted, so a bad name is rejected before the rip starts."""
+    problems = []
+    if not _safe_title(data.get("title")):
+        problems.append("The title has no characters that can be used in a file name.")
+    imdb_id = (data.get("imdb_id") or "").strip()
+    if imdb_id and not IMDB_ID_RE.match(imdb_id):
+        problems.append(f"imdb_id '{imdb_id}' is not an IMDb id like tt0123456.")
+    return problems
 
 
 def _ingest_folder_name(job: RipJob) -> str:
-    base = f"{job.title} ({job.year})"
-    if job.imdb_id:
-        base += f" [imdbid-{job.imdb_id}]"
+    base = f"{_title_part(job.title)} ({job.year})"
+    imdb_id = _safe_title(job.imdb_id)
+    if imdb_id:
+        base += f" [imdbid-{imdb_id}]"
     return base
 
 
@@ -53,7 +86,7 @@ def _episode_filename(ep_value: str, show_title: str) -> str:
     """e.g. 'S01E03 - Pilot' + 'Burn Notice' → 'Burn Notice S01E03 - Pilot.mkv'
     ep_value may be just a code ('S01E03') or code + name ('S01E03 - Pilot').
     """
-    return f"{_safe_title(show_title)} {ep_value}.mkv"
+    return f"{_title_part(show_title)} {_safe_title(ep_value)}.mkv"
 
 
 # Extras category slug -> filename suffix token. Must match a token
@@ -98,6 +131,7 @@ def _build_dest_name(
     `content_type_counts` (mutated in place) disambiguates multiple files of
     the same content type on one disc.
     """
+    title = _title_part(title)
     suffix = CONTENT_TYPE_SUFFIX.get(content_type) if content_type else None
     if suffix:
         counts = content_type_counts if content_type_counts is not None else {}
@@ -111,7 +145,8 @@ def _build_dest_name(
         if total > 1:
             dest_name = f"{title} ({year}) - Version {i + 1}.mkv"
     else:
-        ep_code = episode_map.get(title_idx, f"S{season or 1:02d}E{i + 1:02d}")
+        fallback = f"S{season or 1:02d}E{i + 1:02d}"
+        ep_code = _safe_title(episode_map.get(title_idx, fallback)) or fallback
         dest_name = _episode_filename(ep_code, title)
     return dest_name
 
@@ -132,6 +167,14 @@ DURATION_TOLERANCE = 0.02
 
 _MAX_TITLE_MESSAGES = 50
 
+INTERRUPTED_RIP_ERROR = (
+    "The service restarted during the rip, so the rip could not finish. Retry the job to rip again."
+)
+INTERRUPTED_DELIVERY_ERROR = (
+    "The service restarted during delivery. Some files may already be in the ingest folder "
+    "and the rest are still in the rip folder; check both before retrying."
+)
+
 
 def _names_in(folder: Path) -> set[str]:
     """Lower-cased names of what is in ``folder`` now, from its listing.
@@ -147,7 +190,155 @@ def _names_in(folder: Path) -> set[str]:
         return set()
 
 
-def _deliver_file(src: Path, dest: Path) -> None:
+class JobCancelled(Exception):
+    """The user cancelled the job; raised at the next safe point."""
+
+
+_COPY_CHUNK = 8 * 1024 * 1024
+
+# Job progress is one 0-100 figure: the rip ends at 60, delivery moves it by
+# bytes towards 100, and 100 itself is written only when the job is done.
+RIP_PROGRESS_END = 60.0
+_DELIVERY_PROGRESS_END = 99.0
+# How often a running move's byte count is turned into progress.
+_PROGRESS_POLL_SECONDS = 1.0
+
+
+def _delivery_progress(moved: int, total: int) -> float:
+    fraction = min(moved / total, 1.0) if total > 0 else 1.0
+    return RIP_PROGRESS_END + (_DELIVERY_PROGRESS_END - RIP_PROGRESS_END) * fraction
+
+
+_GB = 1024 ** 3
+
+
+def _gb(n: float) -> str:
+    return f"{n / _GB:.1f} GB"
+
+
+def _free_bytes(path: Path) -> Optional[int]:
+    """Free space at ``path`` (or its nearest existing parent); None if unknown."""
+    path = Path(path)
+    while not path.exists() and path.parent != path:
+        path = path.parent
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def _same_filesystem(a: Path, b: Path) -> bool:
+    b = Path(b)
+    while not b.exists() and b.parent != b:
+        b = b.parent
+    try:
+        return os.stat(a).st_dev == os.stat(b).st_dev
+    except OSError:
+        return False
+
+
+def _with_margin(n: int) -> int:
+    return int(n * (1 + max(settings.free_space_margin_percent, 0) / 100))
+
+
+def _rip_space_needed(job: RipJob, scan: Optional[DiscScan]) -> tuple[int, str]:
+    """Bytes the rip needs free, and how that was worked out."""
+    sizes = {
+        t.get("index"): t.get("file_size_bytes") or 0
+        for t in ((scan.parsed or {}).get("titles") or [])
+    } if scan is not None else {}
+    selected = [sizes.get(i, 0) for i in job.mkv_title_indices]
+    if selected and all(selected):
+        return _with_margin(sum(selected)), "the selected titles' sizes plus margin"
+    min_gb = settings.rip_min_free_gb_bluray if job.disc_type == "bluray" else settings.rip_min_free_gb_dvd
+    disc = "Blu-ray" if job.disc_type == "bluray" else "DVD"
+    return max(int(min_gb * _GB), _with_margin(sum(selected))), f"the minimum for a {disc}"
+
+
+def _remove_rip_dir(rip_dir: Optional[str], job_id: str) -> bool:
+    """Delete one job's own rip directory; True if it was removed.
+
+    Refuses (and logs) anything that is not a folder named after the job
+    strictly inside the configured rips root, a symlink, or a folder that
+    holds the ingest root. Never called for delivered files: those live in
+    the ingest folder.
+    """
+    if not rip_dir:
+        return False
+    path = Path(rip_dir)
+    try:
+        root = Path(settings.rips_root).resolve()
+        target = path.resolve()
+        ingest = Path(settings.ingest_root).resolve()
+    except OSError:
+        return False
+    if (
+        path.is_symlink()
+        or target.name != job_id[:8]
+        or root not in target.parents
+        or ingest == target
+        or target in ingest.parents
+    ):
+        logger.warning("rip_dir_delete_refused", job_id=job_id, rip_dir=rip_dir)
+        return False
+    if not target.is_dir():
+        return False
+    shutil.rmtree(target)
+    return True
+
+
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _try_rename(src: Path, dest: Path) -> bool:
+    """Rename when both paths are on one filesystem; False when they are not."""
+    try:
+        os.rename(src, dest)
+        return True
+    except OSError:
+        return False
+
+
+def _move_into(src: Path, tmp: Path, on_bytes: Callable[[int], None], cancel: Optional[threading.Event]) -> bool:
+    """Put ``src``'s content at ``tmp``. A rename when it can be (True: ``src``
+    is gone); otherwise a chunked copy (False: ``src`` is still there) that
+    stops between chunks when ``cancel`` is set, removing what it wrote."""
+    if cancel is not None and cancel.is_set():
+        raise JobCancelled()
+    size = src.stat().st_size
+    if _try_rename(src, tmp):
+        on_bytes(size)
+        return True
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            while chunk := fin.read(_COPY_CHUNK):
+                if cancel is not None and cancel.is_set():
+                    raise JobCancelled()
+                fout.write(chunk)
+                on_bytes(len(chunk))
+        try:
+            shutil.copystat(src, tmp)
+        except OSError:
+            pass  # times/permissions are not worth failing a delivery over
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return False
+
+
+def _deliver_file(
+    src: Path,
+    dest: Path,
+    on_bytes: Optional[Callable[[int], None]] = None,
+    cancel: Optional[threading.Event] = None,
+) -> None:
     """Move ``src`` to ``dest`` under a fresh temporary name, then rename it.
 
     On the CIFS share, a name another machine moved away can stay in the
@@ -155,15 +346,27 @@ def _deliver_file(src: Path, dest: Path) -> None:
     EINVAL, while a rename onto it works and clears the stale entry. Writing
     to a name no one has used, then renaming, also means the watcher never
     sees a half-copied ``.mkv``.
+
+    Blocking: run it in a worker thread. ``on_bytes`` is told how many bytes
+    have moved; a set ``cancel`` stops a copy between chunks (``JobCancelled``)
+    and leaves ``src`` where it was and nothing at ``dest``.
     """
     tmp = dest.with_name(f".{dest.stem}.{uuid4().hex[:8]}.partial")
-    shutil.move(str(src), str(tmp))
+    renamed = _move_into(src, tmp, on_bytes or (lambda _n: None), cancel)
     try:
         os.replace(tmp, dest)
     except OSError:
         # Put the file back so a retry still has it.
-        shutil.move(str(tmp), str(src))
+        if renamed:
+            os.rename(tmp, src)
+        else:
+            tmp.unlink(missing_ok=True)
         raise
+    if not renamed:
+        try:
+            src.unlink()
+        except OSError:
+            pass  # the copy is in place; the rip dir is removed after delivery
 
 
 def _unique_dest_name(dest_dir: Path, name: str, taken: set[str]) -> str:
@@ -313,6 +516,9 @@ class JobManager:
         self._new_job_event = asyncio.Event()
         self._active_proc: Optional[asyncio.subprocess.Process] = None
         self._active_job_id: Optional[str] = None
+        # Set by cancel_job for the active job; read by the delivery thread.
+        self._cancel_requested = threading.Event()
+        self._delivery_begun: set[str] = set()
         self._log_subscribers: dict[str, list[asyncio.Queue]] = {}
         self._last_written_progress: dict[str, float] = {}
 
@@ -380,21 +586,46 @@ class JobManager:
             return q.all()
 
     def recover_stale_jobs(self) -> int:
-        """Fail any jobs left in active states from a previous run."""
+        """Fail any jobs left in active states from a previous run.
+
+        Called at startup, before the worker starts (which then picks up the
+        jobs still queued). A rip cannot be resumed: the job fails and its
+        partial rip folder is removed, so a retry starts clean. A delivery is
+        not resumed either: the job fails, saying that some files may already
+        be in the ingest folder, and the rip folder (with the files not yet
+        moved) is kept for whoever sorts it out.
+        """
         with SessionLocal() as db:
             stale = (
                 db.query(RipJob)
-                .filter(RipJob.status.in_(("ripping", "delivering")))
+                .filter(RipJob.status.in_(("ripping", "encoding", "delivering")))
                 .all()
             )
+            recovered = [(job.id, job.status, job.rip_dir) for job in stale]
             for job in stale:
+                if job.status == "delivering":
+                    job.error = INTERRUPTED_DELIVERY_ERROR
+                else:
+                    job.error = INTERRUPTED_RIP_ERROR
                 job.status = "failed"
-                job.error = "Service restarted while job was in progress"
                 job.updated_at = datetime.utcnow()
             db.commit()
-            return len(stale)
+
+        for job_id, previous, rip_dir in recovered:
+            note = "[ERROR] " + (INTERRUPTED_DELIVERY_ERROR if previous == "delivering" else INTERRUPTED_RIP_ERROR)
+            try:
+                self._append_log(job_id, note)
+                if previous != "delivering" and _remove_rip_dir(rip_dir, job_id):
+                    self._append_log(job_id, f"[rip] Removed the unfinished rip folder: {rip_dir}")
+            except Exception as exc:  # recovery must not stop the service starting
+                logger.warning("stale_job_cleanup_failed", job_id=job_id, error=str(exc))
+            self._write_terminal_manifest(job_id, "failed")
+        return len(recovered)
 
     def cancel_job(self, job_id: str) -> bool:
+        if self._active_job_id == job_id:
+            # Stops a delivery between files, or within a copy between chunks.
+            self._cancel_requested.set()
         if self._active_job_id == job_id and self._active_proc:
             try:
                 self._active_proc.terminate()
@@ -423,14 +654,24 @@ class JobManager:
     # ------------------------------------------------------------------
 
     async def run_worker(self):
+        # Drain the queue first: jobs still queued from before a restart are
+        # picked up in order without waiting for someone to submit another.
         while True:
-            await self._new_job_event.wait()
-            self._new_job_event.clear()
             while True:
                 job = self._next_queued()
                 if not job:
                     break
-                await self._process_job(job.id)
+                try:
+                    await self._process_job(job.id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # Never let one job stop the worker, or pick it up forever.
+                    logger.error("job_processing_crashed", job_id=job.id, error=str(exc))
+                    if self._job_status(job.id) == "queued":
+                        self._set_status(job.id, "failed", error=f"The job could not start: {exc}")
+            await self._new_job_event.wait()
+            self._new_job_event.clear()
 
     def _next_queued(self) -> Optional[RipJob]:
         with SessionLocal() as db:
@@ -447,6 +688,7 @@ class JobManager:
 
     async def _process_job(self, job_id: str):
         self._active_job_id = job_id
+        self._cancel_requested = threading.Event()
 
         # Open full log file for this job
         log_dir = Path(settings.logs_root)
@@ -468,15 +710,18 @@ class JobManager:
         try:
             await self._run_rip(job_id, log)
             await self._run_deliver(job_id, log)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, JobCancelled):
             self._set_status(job_id, "cancelled")
+            await self._discard_unfinished_rip(job_id, log)
             self._write_terminal_manifest(job_id, "cancelled")
         except Exception as exc:
             self._set_status(job_id, "failed", error=str(exc))
             await log(f"[ERROR] {exc}")
+            await self._discard_unfinished_rip(job_id, log)
             self._write_terminal_manifest(job_id, "failed")
         finally:
             self._active_job_id = None
+            self._delivery_begun.discard(job_id)
             try:
                 log_fh.close()
             except Exception:
@@ -485,12 +730,25 @@ class JobManager:
             for q in list(self._log_subscribers.get(job_id, [])):
                 await q.put(None)
 
+    async def _discard_unfinished_rip(self, job_id: str, log) -> None:
+        """A job that failed or was cancelled before delivery began: its rip
+        dir holds nothing anyone will use (a retry rips into a new folder)."""
+        if job_id in self._delivery_begun:
+            await log("[rip] Rip folder kept: delivery had started, it holds the files not yet moved")
+            return
+        job = self.get_job(job_id)
+        try:
+            if job is not None and _remove_rip_dir(job.rip_dir, job_id):
+                await log(f"[rip] Removed the unfinished rip folder: {job.rip_dir}")
+        except OSError as exc:
+            await log(f"[warn] Could not remove the rip folder: {exc}")
+
     async def _run_rip(self, job_id: str, log):
         job = self._set_status(job_id, "ripping")
         rip_dir = os.path.join(
             settings.rips_root,
             job.media_type + "s",
-            _safe_name(job.title),
+            _safe_name(job.title) or "untitled",
             job_id[:8],
         )
         Path(rip_dir).mkdir(parents=True, exist_ok=True)
@@ -522,11 +780,24 @@ class JobManager:
         if minlength:
             await log(f"[rip] Scan included short titles: ripping with {minlength[0]}")
 
+        need, basis = _rip_space_needed(job, duration_scan)
+        free = _free_bytes(Path(rip_dir))
+        if free is None:
+            await log("[warn] Could not read the free space of the rips folder; ripping anyway")
+        elif free < need:
+            raise RuntimeError(
+                f"Not enough free space to rip: about {_gb(need)} needed in the rips folder "
+                f"({basis}), {_gb(free)} free."
+            )
+        else:
+            await log(f"[rip] Free space: {_gb(free)} (about {_gb(need)} needed)")
+
         total = len(job.mkv_title_indices)
         ripped_count = 0
         failed: list[str] = []
 
-        # Rip phase occupies 0-60% of overall job progress.
+        # Rip phase (including each title's hash and probe) occupies 0-60% of
+        # overall job progress; delivery takes it from 60 to 100.
         for title_num, idx in enumerate(job.mkv_title_indices, 1):
             await log(f"[rip] ── Title {title_num}/{total} (disc index {idx}) ──")
             # Snapshot before ripping so the files this title produced can be
@@ -552,7 +823,7 @@ class JobManager:
                 for out in parser.feed(line):
                     await log(out)
                 if parser.fraction is not None:
-                    self._set_progress(job_id, ((title_num - 1) + parser.fraction) / total * 60)
+                    self._set_progress(job_id, ((title_num - 1) + parser.fraction) / total * RIP_PROGRESS_END)
 
                 # The disc in the drive must be the one this job was set up from.
                 mismatch: Optional[str] = None
@@ -656,6 +927,8 @@ class JobManager:
                 )
                 ripped_count += 1
 
+            # The title's slice is complete only once its files are hashed and probed.
+            self._set_progress(job_id, title_num / total * RIP_PROGRESS_END)
             await log(f"[rip] Title {title_num}/{total} done")
 
         self._update_field(job_id, rip_finished_at=datetime.utcnow())
@@ -720,14 +993,27 @@ class JobManager:
         await log(f"[crop] {path.name} done")
         return letterbox_service.describe(crop, width, height, interlaced)
 
+    def _cancel_event(self, job_id: str) -> threading.Event:
+        return self._cancel_requested if self._active_job_id == job_id else threading.Event()
+
+    def _cancel_wanted(self, job_id: str, cancel: threading.Event) -> bool:
+        return cancel.is_set() or self._job_status(job_id) == "cancelled"
+
     async def _run_deliver(self, job_id: str, log):
+        cancel = self._cancel_event(job_id)
+        # A cancel that arrived after the last title (while it was hashed or
+        # cropped) must not be overwritten by "delivering".
+        if self._cancel_wanted(job_id, cancel):
+            raise JobCancelled()
         job = self._set_status(job_id, "delivering")
+        # From here on a failed or cancelled job keeps its rip dir: it holds
+        # the only copy of every file not yet moved.
+        self._delivery_begun.add(job_id)
         title_dir = Path(settings.ingest_root) / _ingest_folder_name(job)
         dest_dir = title_dir
         if job.media_type == "show" and job.season is not None:
             dest_dir = dest_dir / f"Season {job.season:02d}"
 
-        dest_dir.mkdir(parents=True, exist_ok=True)
         await log(f"[deliver] Destination: {dest_dir}")
 
         rows = self._rip_titles(job_id)
@@ -743,6 +1029,20 @@ class JobManager:
             rows = self._rip_titles(job_id)
 
         ripped = [r for r in rows if r.status == "ripped" and r.rip_path]
+        sizes = {row.id: _file_size(Path(row.rip_path)) for row in ripped}
+        total_bytes = sum(sizes.values())
+
+        # Fail before anything is written to the share if the files cannot fit.
+        if ripped and not _same_filesystem(Path(ripped[0].rip_path).parent, dest_dir):
+            need = _with_margin(total_bytes)
+            free = _free_bytes(dest_dir)
+            if free is not None and free < need:
+                raise RuntimeError(
+                    f"Not enough free space in the ingest folder: about {_gb(need)} needed for "
+                    f"{len(ripped)} file(s), {_gb(free)} free."
+                )
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
         planned = self._plan_destinations(job, ripped, dest_dir)
         for row in ripped:
             self._update_rip_title(row.id, dest_path=str(planned[row.id]))
@@ -762,18 +1062,51 @@ class JobManager:
         else:
             await log("[deliver] my-media-manager did not take the rip record yet — will retry after delivery")
 
+        moved_before = 0
+        self._set_progress(job_id, RIP_PROGRESS_END, force=True)
+
         delivered = []
         for row in ripped:
             src_path, dest_file = Path(row.rip_path), planned[row.id]
-            await log(f"[deliver] Moving {src_path.name} → {dest_file.name}")
-            _deliver_file(src_path, dest_file)
+            try:
+                # Safe point: between files.
+                if self._cancel_wanted(job_id, cancel):
+                    raise JobCancelled()
+                await log(f"[deliver] Moving {src_path.name} → {dest_file.name}")
+                # A multi-GB copy to the share must not stall the event loop
+                # (health checks, progress polling, cancel requests). A cancel
+                # stops a copy between chunks and leaves nothing at dest_file.
+                moved = [0]
+
+                def _count(n: int, moved=moved) -> None:
+                    moved[0] += n
+
+                move = asyncio.ensure_future(
+                    asyncio.to_thread(_deliver_file, src_path, dest_file, _count, cancel)
+                )
+                while not move.done():
+                    await asyncio.wait({move}, timeout=_PROGRESS_POLL_SECONDS)
+                    self._set_progress(job_id, _delivery_progress(moved_before + moved[0], total_bytes))
+                await move
+                moved_before += sizes[row.id]
+                self._set_progress(job_id, _delivery_progress(moved_before, total_bytes))
+            except JobCancelled:
+                await self._record_cancelled_delivery(
+                    job_id, delivered, len(ripped), catalog_disc, title_dir, log
+                )
+                raise
             self._update_rip_title(row.id, status="delivered")
             delivered.append(str(dest_file))
 
+        if self._cancel_wanted(job_id, cancel):
+            await log("[deliver] Cancel arrived after every file was delivered; finishing the job")
+
         # Clean up rip dir
         try:
-            shutil.rmtree(job.rip_dir)
-            await log(f"[deliver] Cleaned rip dir: {job.rip_dir}")
+            if _remove_rip_dir(job.rip_dir, job_id):
+                await log(f"[deliver] Cleaned rip dir: {job.rip_dir}")
+            else:
+                await log(f"[deliver] Warning: left the rip dir in place: {job.rip_dir}")
         except Exception as e:
             await log(f"[deliver] Warning: could not clean rip dir: {e}")
 
@@ -796,8 +1129,27 @@ class JobManager:
                     if linked else "[deliver] Warning: could not link files to catalog disc either"
                 )
 
+        self._set_progress(job_id, 100.0, force=True)
         self._set_status(job_id, "done")
         await log(f"[deliver] Job complete. {len(delivered)} file(s) delivered.")
+
+    async def _record_cancelled_delivery(
+        self, job_id: str, delivered: list[str], total: int,
+        catalog_disc: Optional[dict], title_dir: Path, log,
+    ) -> None:
+        """Record what a cancelled delivery left where: delivered files stay in
+        the ingest folder, the others stay in the rip dir."""
+        self._update_field(job_id, output_paths=delivered)
+        await log(
+            f"[deliver] Cancelled: {len(delivered)} of {total} file(s) were delivered; "
+            "the rest are still in the rip folder"
+        )
+        try:
+            self._write_manifest(job_id, "cancelled", catalog_disc, str(title_dir))
+            if delivered:
+                await self.sync_library(job_id)
+        except Exception as exc:  # never mask the cancel itself
+            logger.warning("cancelled_delivery_record_failed", job_id=job_id, error=str(exc))
 
     # ------------------------------------------------------------------
     # Manifest
@@ -1004,10 +1356,10 @@ class JobManager:
                 )
             return job
 
-    def _set_progress(self, job_id: str, value: float) -> None:
+    def _set_progress(self, job_id: str, value: float, force: bool = False) -> None:
         """Write progress to DB only when it moves by ≥2 points (avoids per-PRGV-line writes)."""
         last = self._last_written_progress.get(job_id, -99)
-        if abs(value - last) < 2.0:
+        if not force and abs(value - last) < 2.0:
             return
         self._last_written_progress[job_id] = value
         with SessionLocal() as db:

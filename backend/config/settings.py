@@ -35,6 +35,15 @@ class Settings(BaseSettings):
     letterbox_preset: str = Field(default="slow", validation_alias="LETTERBOX_PRESET")
     letterbox_timeout_seconds: int = Field(default=3 * 3600, validation_alias="LETTERBOX_TIMEOUT_SECONDS")
 
+    # Free-space checks. Before a rip, the rips folder needs the selected
+    # titles' sizes from the scan plus the margin; when the scan has no size
+    # for a title, the minimum for the disc type instead. Before delivery, the
+    # ingest folder needs the files' sizes plus the margin (skipped when the
+    # rip dir is on the same filesystem, where delivery is a rename).
+    free_space_margin_percent: float = Field(default=10.0, validation_alias="FREE_SPACE_MARGIN_PERCENT")
+    rip_min_free_gb_dvd: float = Field(default=10.0, validation_alias="RIP_MIN_FREE_GB_DVD")
+    rip_min_free_gb_bluray: float = Field(default=50.0, validation_alias="RIP_MIN_FREE_GB_BLURAY")
+
     # Fail a job whose scan was explicitly chosen if the drive turns out to
     # hold a different disc. Turn off if it ever rejects the right disc.
     verify_disc_matches_scan: bool = Field(default=True, validation_alias="VERIFY_DISC_MATCHES_SCAN")

@@ -16,6 +16,10 @@ os.environ.setdefault("INGEST_ROOT", os.path.join(_tmpdir, "ingest"))
 # Most tests are about ripping, not the catalog; the ones about the
 # requirement turn it on themselves.
 os.environ.setdefault("REQUIRE_CATALOG_DISC", "false")
+# The test machine's free disk space must not decide whether a fake rip
+# runs; the free-space tests set the minimums themselves.
+os.environ.setdefault("RIP_MIN_FREE_GB_DVD", "0")
+os.environ.setdefault("RIP_MIN_FREE_GB_BLURAY", "0")
 
 import pytest
 from sqlalchemy import delete
