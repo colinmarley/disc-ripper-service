@@ -188,6 +188,25 @@ class JobCancelled(Exception):
 
 _COPY_CHUNK = 8 * 1024 * 1024
 
+# Job progress is one 0-100 figure: the rip ends at 60, delivery moves it by
+# bytes towards 100, and 100 itself is written only when the job is done.
+RIP_PROGRESS_END = 60.0
+_DELIVERY_PROGRESS_END = 99.0
+# How often a running move's byte count is turned into progress.
+_PROGRESS_POLL_SECONDS = 1.0
+
+
+def _delivery_progress(moved: int, total: int) -> float:
+    fraction = min(moved / total, 1.0) if total > 0 else 1.0
+    return RIP_PROGRESS_END + (_DELIVERY_PROGRESS_END - RIP_PROGRESS_END) * fraction
+
+
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
 
 def _try_rename(src: Path, dest: Path) -> bool:
     """Rename when both paths are on one filesystem; False when they are not."""
@@ -630,7 +649,8 @@ class JobManager:
         ripped_count = 0
         failed: list[str] = []
 
-        # Rip phase occupies 0-60% of overall job progress.
+        # Rip phase (including each title's hash and probe) occupies 0-60% of
+        # overall job progress; delivery takes it from 60 to 100.
         for title_num, idx in enumerate(job.mkv_title_indices, 1):
             await log(f"[rip] ── Title {title_num}/{total} (disc index {idx}) ──")
             # Snapshot before ripping so the files this title produced can be
@@ -656,7 +676,7 @@ class JobManager:
                 for out in parser.feed(line):
                     await log(out)
                 if parser.fraction is not None:
-                    self._set_progress(job_id, ((title_num - 1) + parser.fraction) / total * 60)
+                    self._set_progress(job_id, ((title_num - 1) + parser.fraction) / total * RIP_PROGRESS_END)
 
                 # The disc in the drive must be the one this job was set up from.
                 mismatch: Optional[str] = None
@@ -760,6 +780,8 @@ class JobManager:
                 )
                 ripped_count += 1
 
+            # The title's slice is complete only once its files are hashed and probed.
+            self._set_progress(job_id, title_num / total * RIP_PROGRESS_END)
             await log(f"[rip] Title {title_num}/{total} done")
 
         self._update_field(job_id, rip_finished_at=datetime.utcnow())
@@ -877,6 +899,11 @@ class JobManager:
         else:
             await log("[deliver] my-media-manager did not take the rip record yet — will retry after delivery")
 
+        sizes = {row.id: _file_size(Path(row.rip_path)) for row in ripped}
+        total_bytes = sum(sizes.values())
+        moved_before = 0
+        self._set_progress(job_id, RIP_PROGRESS_END, force=True)
+
         delivered = []
         for row in ripped:
             src_path, dest_file = Path(row.rip_path), planned[row.id]
@@ -888,7 +915,20 @@ class JobManager:
                 # A multi-GB copy to the share must not stall the event loop
                 # (health checks, progress polling, cancel requests). A cancel
                 # stops a copy between chunks and leaves nothing at dest_file.
-                await asyncio.to_thread(_deliver_file, src_path, dest_file, None, cancel)
+                moved = [0]
+
+                def _count(n: int, moved=moved) -> None:
+                    moved[0] += n
+
+                move = asyncio.ensure_future(
+                    asyncio.to_thread(_deliver_file, src_path, dest_file, _count, cancel)
+                )
+                while not move.done():
+                    await asyncio.wait({move}, timeout=_PROGRESS_POLL_SECONDS)
+                    self._set_progress(job_id, _delivery_progress(moved_before + moved[0], total_bytes))
+                await move
+                moved_before += sizes[row.id]
+                self._set_progress(job_id, _delivery_progress(moved_before, total_bytes))
             except JobCancelled:
                 await self._record_cancelled_delivery(
                     job_id, delivered, len(ripped), catalog_disc, title_dir, log
@@ -926,6 +966,7 @@ class JobManager:
                     if linked else "[deliver] Warning: could not link files to catalog disc either"
                 )
 
+        self._set_progress(job_id, 100.0, force=True)
         self._set_status(job_id, "done")
         await log(f"[deliver] Job complete. {len(delivered)} file(s) delivered.")
 
@@ -1152,10 +1193,10 @@ class JobManager:
                 )
             return job
 
-    def _set_progress(self, job_id: str, value: float) -> None:
+    def _set_progress(self, job_id: str, value: float, force: bool = False) -> None:
         """Write progress to DB only when it moves by ≥2 points (avoids per-PRGV-line writes)."""
         last = self._last_written_progress.get(job_id, -99)
-        if abs(value - last) < 2.0:
+        if not force and abs(value - last) < 2.0:
             return
         self._last_written_progress[job_id] = value
         with SessionLocal() as db:

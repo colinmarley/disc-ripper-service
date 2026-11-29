@@ -142,6 +142,76 @@ async def test_cancel_after_the_last_title_is_not_overwritten_by_delivery(make_j
     assert _job(job_id).output_paths == []
 
 
+# ── P7: progress runs 60 → 100 through delivery ────────────────────────────
+
+@pytest.mark.asyncio
+async def test_delivery_advances_progress_to_100_only_when_done(make_job, monkeypatch):
+    job_id = make_job(status="queued", title="Progress Show", year=2015, media_type="show",
+                      season=1, mkv_title_indices=[0, 1, 2])
+    real_deliver = jm._deliver_file
+    seen = []  # (progress, status) as each file starts moving
+
+    def _deliver(src, dest, *args):
+        job = _job(job_id)
+        seen.append((job.progress, job.status))
+        real_deliver(src, dest, *args)
+
+    monkeypatch.setattr(jm, "_deliver_file", _deliver)
+    await _process(job_id, {i: {"files": [f"{i}.mkv"]} for i in range(3)})
+
+    assert [s for _, s in seen] == ["delivering"] * 3
+    progress = [p for p, _ in seen]
+    assert progress[0] == pytest.approx(60.0)
+    assert progress == sorted(progress) and progress[-1] > progress[0]
+    assert all(p < 100 for p in progress)
+    job = _job(job_id)
+    assert (job.status, job.progress) == ("done", 100.0)
+
+
+@pytest.mark.asyncio
+async def test_progress_moves_within_one_large_copy(make_job, monkeypatch):
+    job_id = make_job(status="queued", title="One Big File", year=2016, mkv_title_indices=[0])
+    monkeypatch.setattr(jm, "_try_rename", lambda s, d: False)
+    monkeypatch.setattr(jm, "_COPY_CHUNK", 2)
+    monkeypatch.setattr(jm, "_PROGRESS_POLL_SECONDS", 0.01)
+    real_move = jm._move_into
+
+    def _slow_move(src, tmp, on_bytes, cancel):
+        def _bytes(n):
+            on_bytes(n)
+            time.sleep(0.02)  # a slow share
+        return real_move(src, tmp, _bytes, cancel)
+
+    monkeypatch.setattr(jm, "_move_into", _slow_move)
+    written = []
+    real_set = job_manager._set_progress
+
+    def _spy(jid, value, force=False):
+        written.append(value)
+        real_set(jid, value, force)
+
+    monkeypatch.setattr(job_manager, "_set_progress", _spy)
+    await _process(job_id, {0: {"files": ["big.mkv"]}})
+
+    during = [v for v in written if 60 < v < 99]
+    assert during, f"no progress written while the file was copied: {written}"
+    assert _job(job_id).progress == 100.0
+
+
+@pytest.mark.asyncio
+async def test_failed_delivery_does_not_report_100(make_job, monkeypatch):
+    job_id = make_job(status="queued", title="Share Down", year=2017, mkv_title_indices=[0])
+
+    def _fail(*args):
+        raise OSError("share unavailable")
+
+    monkeypatch.setattr(jm, "_deliver_file", _fail)
+    await _process(job_id, {0: {"files": ["a.mkv"]}})
+    job = _job(job_id)
+    assert job.status == "failed"
+    assert 60 <= job.progress < 100
+
+
 # ── P3: the event loop stays responsive during a slow move ─────────────────
 
 @pytest.mark.asyncio
