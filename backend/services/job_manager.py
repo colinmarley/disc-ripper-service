@@ -247,6 +247,38 @@ def _rip_space_needed(job: RipJob, scan: Optional[DiscScan]) -> tuple[int, str]:
     return max(int(min_gb * _GB), _with_margin(sum(selected))), f"the minimum for a {disc}"
 
 
+def _remove_rip_dir(rip_dir: Optional[str], job_id: str) -> bool:
+    """Delete one job's own rip directory; True if it was removed.
+
+    Refuses (and logs) anything that is not a folder named after the job
+    strictly inside the configured rips root, a symlink, or a folder that
+    holds the ingest root. Never called for delivered files: those live in
+    the ingest folder.
+    """
+    if not rip_dir:
+        return False
+    path = Path(rip_dir)
+    try:
+        root = Path(settings.rips_root).resolve()
+        target = path.resolve()
+        ingest = Path(settings.ingest_root).resolve()
+    except OSError:
+        return False
+    if (
+        path.is_symlink()
+        or target.name != job_id[:8]
+        or root not in target.parents
+        or ingest == target
+        or target in ingest.parents
+    ):
+        logger.warning("rip_dir_delete_refused", job_id=job_id, rip_dir=rip_dir)
+        return False
+    if not target.is_dir():
+        return False
+    shutil.rmtree(target)
+    return True
+
+
 def _file_size(path: Path) -> int:
     try:
         return path.stat().st_size
@@ -478,6 +510,7 @@ class JobManager:
         self._active_job_id: Optional[str] = None
         # Set by cancel_job for the active job; read by the delivery thread.
         self._cancel_requested = threading.Event()
+        self._delivery_begun: set[str] = set()
         self._log_subscribers: dict[str, list[asyncio.Queue]] = {}
         self._last_written_progress: dict[str, float] = {}
 
@@ -639,13 +672,16 @@ class JobManager:
             await self._run_deliver(job_id, log)
         except (asyncio.CancelledError, JobCancelled):
             self._set_status(job_id, "cancelled")
+            await self._discard_unfinished_rip(job_id, log)
             self._write_terminal_manifest(job_id, "cancelled")
         except Exception as exc:
             self._set_status(job_id, "failed", error=str(exc))
             await log(f"[ERROR] {exc}")
+            await self._discard_unfinished_rip(job_id, log)
             self._write_terminal_manifest(job_id, "failed")
         finally:
             self._active_job_id = None
+            self._delivery_begun.discard(job_id)
             try:
                 log_fh.close()
             except Exception:
@@ -653,6 +689,19 @@ class JobManager:
             # Signal EOF to all log subscribers
             for q in list(self._log_subscribers.get(job_id, [])):
                 await q.put(None)
+
+    async def _discard_unfinished_rip(self, job_id: str, log) -> None:
+        """A job that failed or was cancelled before delivery began: its rip
+        dir holds nothing anyone will use (a retry rips into a new folder)."""
+        if job_id in self._delivery_begun:
+            await log("[rip] Rip folder kept: delivery had started, it holds the files not yet moved")
+            return
+        job = self.get_job(job_id)
+        try:
+            if job is not None and _remove_rip_dir(job.rip_dir, job_id):
+                await log(f"[rip] Removed the unfinished rip folder: {job.rip_dir}")
+        except OSError as exc:
+            await log(f"[warn] Could not remove the rip folder: {exc}")
 
     async def _run_rip(self, job_id: str, log):
         job = self._set_status(job_id, "ripping")
@@ -917,6 +966,9 @@ class JobManager:
         if self._cancel_wanted(job_id, cancel):
             raise JobCancelled()
         job = self._set_status(job_id, "delivering")
+        # From here on a failed or cancelled job keeps its rip dir: it holds
+        # the only copy of every file not yet moved.
+        self._delivery_begun.add(job_id)
         title_dir = Path(settings.ingest_root) / _ingest_folder_name(job)
         dest_dir = title_dir
         if job.media_type == "show" and job.season is not None:
@@ -1011,8 +1063,10 @@ class JobManager:
 
         # Clean up rip dir
         try:
-            shutil.rmtree(job.rip_dir)
-            await log(f"[deliver] Cleaned rip dir: {job.rip_dir}")
+            if _remove_rip_dir(job.rip_dir, job_id):
+                await log(f"[deliver] Cleaned rip dir: {job.rip_dir}")
+            else:
+                await log(f"[deliver] Warning: left the rip dir in place: {job.rip_dir}")
         except Exception as e:
             await log(f"[deliver] Warning: could not clean rip dir: {e}")
 
