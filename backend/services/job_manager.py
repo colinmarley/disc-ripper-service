@@ -5,7 +5,7 @@ Each job goes through: queued → ripping → delivering → done | failed | can
 
 Jobs run sequentially in a background asyncio task. A single asyncio.Event
 is used to signal when a new job is enqueued so the worker loop wakes up
-without polling.
+without polling; on startup the worker first drains the jobs still queued.
 """
 
 import asyncio
@@ -166,6 +166,14 @@ INFERRED_SCAN_MAX_AGE = timedelta(hours=6)
 DURATION_TOLERANCE = 0.02
 
 _MAX_TITLE_MESSAGES = 50
+
+INTERRUPTED_RIP_ERROR = (
+    "The service restarted during the rip, so the rip could not finish. Retry the job to rip again."
+)
+INTERRUPTED_DELIVERY_ERROR = (
+    "The service restarted during delivery. Some files may already be in the ingest folder "
+    "and the rest are still in the rip folder; check both before retrying."
+)
 
 
 def _names_in(folder: Path) -> set[str]:
@@ -578,19 +586,41 @@ class JobManager:
             return q.all()
 
     def recover_stale_jobs(self) -> int:
-        """Fail any jobs left in active states from a previous run."""
+        """Fail any jobs left in active states from a previous run.
+
+        Called at startup, before the worker starts (which then picks up the
+        jobs still queued). A rip cannot be resumed: the job fails and its
+        partial rip folder is removed, so a retry starts clean. A delivery is
+        not resumed either: the job fails, saying that some files may already
+        be in the ingest folder, and the rip folder (with the files not yet
+        moved) is kept for whoever sorts it out.
+        """
         with SessionLocal() as db:
             stale = (
                 db.query(RipJob)
-                .filter(RipJob.status.in_(("ripping", "delivering")))
+                .filter(RipJob.status.in_(("ripping", "encoding", "delivering")))
                 .all()
             )
+            recovered = [(job.id, job.status, job.rip_dir) for job in stale]
             for job in stale:
+                if job.status == "delivering":
+                    job.error = INTERRUPTED_DELIVERY_ERROR
+                else:
+                    job.error = INTERRUPTED_RIP_ERROR
                 job.status = "failed"
-                job.error = "Service restarted while job was in progress"
                 job.updated_at = datetime.utcnow()
             db.commit()
-            return len(stale)
+
+        for job_id, previous, rip_dir in recovered:
+            note = "[ERROR] " + (INTERRUPTED_DELIVERY_ERROR if previous == "delivering" else INTERRUPTED_RIP_ERROR)
+            try:
+                self._append_log(job_id, note)
+                if previous != "delivering" and _remove_rip_dir(rip_dir, job_id):
+                    self._append_log(job_id, f"[rip] Removed the unfinished rip folder: {rip_dir}")
+            except Exception as exc:  # recovery must not stop the service starting
+                logger.warning("stale_job_cleanup_failed", job_id=job_id, error=str(exc))
+            self._write_terminal_manifest(job_id, "failed")
+        return len(recovered)
 
     def cancel_job(self, job_id: str) -> bool:
         if self._active_job_id == job_id:
@@ -624,14 +654,24 @@ class JobManager:
     # ------------------------------------------------------------------
 
     async def run_worker(self):
+        # Drain the queue first: jobs still queued from before a restart are
+        # picked up in order without waiting for someone to submit another.
         while True:
-            await self._new_job_event.wait()
-            self._new_job_event.clear()
             while True:
                 job = self._next_queued()
                 if not job:
                     break
-                await self._process_job(job.id)
+                try:
+                    await self._process_job(job.id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # Never let one job stop the worker, or pick it up forever.
+                    logger.error("job_processing_crashed", job_id=job.id, error=str(exc))
+                    if self._job_status(job.id) == "queued":
+                        self._set_status(job.id, "failed", error=f"The job could not start: {exc}")
+            await self._new_job_event.wait()
+            self._new_job_event.clear()
 
     def _next_queued(self) -> Optional[RipJob]:
         with SessionLocal() as db:
