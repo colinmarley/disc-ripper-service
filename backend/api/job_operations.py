@@ -13,7 +13,7 @@ from services import catalog_client
 from services import manifest as manifest_service
 from services.analysis_service import analyze_failed_job, get_job_analysis
 from config.settings import settings
-from services.job_manager import job_manager
+from services.job_manager import job_manager, path_name_problems
 from homelab_logging import setup_logging, get_logger
 from homelab_logging.config import LoggingConfig
 
@@ -137,6 +137,12 @@ async def start_job(req: StartJobRequest):
         raise HTTPException(status_code=400, detail="media_type must be 'movie' or 'show'")
     if not req.mkv_title_indices:
         raise HTTPException(status_code=400, detail="mkv_title_indices must not be empty")
+    # Names become folders and files only after the rip; reject now one that cannot.
+    problems = path_name_problems(req.model_dump())
+    if problems:
+        raise HTTPException(status_code=400, detail=" ".join(problems))
+    if req.imdb_id is not None:
+        req.imdb_id = req.imdb_id.strip() or None
 
     with SessionLocal() as db:
         dupe = (

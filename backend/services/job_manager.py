@@ -34,18 +34,50 @@ logger = get_logger(__name__)
 
 
 def _safe_name(s: str) -> str:
-    return re.sub(r'[^\w\s\-\.]', '', s).strip().replace(' ', '_')
+    """Rip-dir folder name: word characters only, no leading dots (so '..' is empty)."""
+    return re.sub(r'[^\w\s\-\.]', '', s).strip().replace(' ', '_').lstrip('.')
 
 
-def _safe_title(s: str) -> str:
-    """Sanitize a title for use in a filename, keeping spaces (for readability)."""
-    return re.sub(r'[/\\:*?"<>|\x00-\x1f]', '', s).strip()
+# Characters that cannot appear in a file or folder name on the ingest share
+# (SMB/Windows rules, a superset of the Linux ones) plus control characters.
+_ILLEGAL_IN_NAME = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]')
+
+IMDB_ID_RE = re.compile(r"^tt\d+$")
+
+
+def _safe_title(s: Optional[str]) -> str:
+    """Make text safe to use inside one file or folder name, keeping spaces.
+
+    The one helper for every title, show, episode or custom name that ends up
+    in a path. It removes path separators and other characters illegal in a
+    name, then leading dots (so '..' cannot climb a level and a name never
+    turns into a hidden file the library would skip). A name that is already
+    valid comes back unchanged.
+    """
+    return _ILLEGAL_IN_NAME.sub("", str(s or "")).strip().lstrip(".").strip()
+
+
+def _title_part(title: Optional[str]) -> str:
+    return _safe_title(title) or "Untitled"
+
+
+def path_name_problems(data: dict) -> list[str]:
+    """What in a job request cannot be turned into a file name. Checked when
+    the job is submitted, so a bad name is rejected before the rip starts."""
+    problems = []
+    if not _safe_title(data.get("title")):
+        problems.append("The title has no characters that can be used in a file name.")
+    imdb_id = (data.get("imdb_id") or "").strip()
+    if imdb_id and not IMDB_ID_RE.match(imdb_id):
+        problems.append(f"imdb_id '{imdb_id}' is not an IMDb id like tt0123456.")
+    return problems
 
 
 def _ingest_folder_name(job: RipJob) -> str:
-    base = f"{job.title} ({job.year})"
-    if job.imdb_id:
-        base += f" [imdbid-{job.imdb_id}]"
+    base = f"{_title_part(job.title)} ({job.year})"
+    imdb_id = _safe_title(job.imdb_id)
+    if imdb_id:
+        base += f" [imdbid-{imdb_id}]"
     return base
 
 
@@ -53,7 +85,7 @@ def _episode_filename(ep_value: str, show_title: str) -> str:
     """e.g. 'S01E03 - Pilot' + 'Burn Notice' → 'Burn Notice S01E03 - Pilot.mkv'
     ep_value may be just a code ('S01E03') or code + name ('S01E03 - Pilot').
     """
-    return f"{_safe_title(show_title)} {ep_value}.mkv"
+    return f"{_title_part(show_title)} {_safe_title(ep_value)}.mkv"
 
 
 # Extras category slug -> filename suffix token. Must match a token
@@ -98,6 +130,7 @@ def _build_dest_name(
     `content_type_counts` (mutated in place) disambiguates multiple files of
     the same content type on one disc.
     """
+    title = _title_part(title)
     suffix = CONTENT_TYPE_SUFFIX.get(content_type) if content_type else None
     if suffix:
         counts = content_type_counts if content_type_counts is not None else {}
@@ -111,7 +144,8 @@ def _build_dest_name(
         if total > 1:
             dest_name = f"{title} ({year}) - Version {i + 1}.mkv"
     else:
-        ep_code = episode_map.get(title_idx, f"S{season or 1:02d}E{i + 1:02d}")
+        fallback = f"S{season or 1:02d}E{i + 1:02d}"
+        ep_code = _safe_title(episode_map.get(title_idx, fallback)) or fallback
         dest_name = _episode_filename(ep_code, title)
     return dest_name
 
@@ -490,7 +524,7 @@ class JobManager:
         rip_dir = os.path.join(
             settings.rips_root,
             job.media_type + "s",
-            _safe_name(job.title),
+            _safe_name(job.title) or "untitled",
             job_id[:8],
         )
         Path(rip_dir).mkdir(parents=True, exist_ok=True)
