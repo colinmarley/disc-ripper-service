@@ -2,7 +2,8 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install makemkv from the same PPA used on the host, plus encode tools and Python
+# Install makemkv from the same PPA used on the host, plus ffmpeg/ffprobe
+# (probing ripped files, cropping letterboxed DVDs) and Python
 RUN apt-get update && apt-get install -y --no-install-recommends \
     software-properties-common gpg-agent ca-certificates \
     && add-apt-repository ppa:heyarje/makemkv-beta \
@@ -10,7 +11,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     makemkv-bin \
     makemkv-oss \
     ffmpeg \
-    handbrake-cli \
     python3 \
     python3-venv \
     && rm -rf /var/lib/apt/lists/*

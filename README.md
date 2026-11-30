@@ -9,8 +9,9 @@ an LLM behind any OpenAI-compatible endpoint to read the log and suggest a
 fix.
 
 It is the ripping half of
-[my-media-manager](https://github.com/colinmarley/my-media-manager), but it
-runs fine on its own with its built-in web UI.
+[my-media-manager](https://github.com/colinmarley/my-media-manager), whose
+Rip page is the user interface. The service itself is an HTTP API only (any
+client can drive it; interactive docs at `/docs`).
 
 ## Features
 
@@ -20,10 +21,10 @@ runs fine on its own with its built-in web UI.
   suffixes (`-trailer`, `-featurette`, …) — see
   [docs/NAMING_CONVENTIONS.md](docs/NAMING_CONVENTIONS.md)
 - Delivery to an ingest folder (e.g. one Jellyfin or my-media-manager watches)
-- Retry / cancel, in-browser preview and rename of delivered files
+- Retry / cancel (MakeMKV is stopped, and killed if it does not exit), a
+  per-title rip time-out, streaming and rename of delivered files
 - Optional LLM failure analysis (`POST /jobs/{id}/analyze`)
 - Optional linking of rips to my-media-manager's physical-disc catalog
-- Plain-JS UI served at `/`
 
 ## Requirements
 
@@ -55,7 +56,8 @@ docker compose up -d --build
 curl http://localhost:8083/health   # {"status":"ok"}
 ```
 
-Open `http://<host>:8083/` for the UI. More detail in
+Rip from my-media-manager's Rip page, or explore the API at
+`http://<host>:8083/docs` (send the token when one is set). More detail in
 [docs/SETUP.md](docs/SETUP.md).
 
 ## Configuration
@@ -75,11 +77,11 @@ Defaults are container paths.
 | `DB_PATH` | `/data/ripper/ripper.db` | SQLite job database |
 | `LOGS_ROOT` | `/data/ripper/logs` | Full per-job log files (the DB keeps only a 500-line tail) |
 | `MAKEMKVCON_PATH` | `makemkvcon` | MakeMKV CLI |
-| `HANDBRAKE_PATH` | `HandBrakeCLI` | Reserved for encoding (not used by the current pipeline) |
-| `FFMPEG_PATH` | `ffmpeg` | Reserved (not used by the current pipeline) |
-| `FFPROBE_PATH` | `ffprobe` | Reserved (not used by the current pipeline) |
+| `FFMPEG_PATH` | `ffmpeg` | Used to crop letterboxed DVD titles |
+| `FFPROBE_PATH` | `ffprobe` | Used to probe ripped files |
 | `DISC_DEVICE` | `disc:0` | MakeMKV disc identifier |
 | `SCAN_TIMEOUT_SECONDS` | `300` | How long to wait for a disc scan |
+| `RIP_TIMEOUT_SECONDS` | `21600` (6 h) | How long one title's rip may run. Past it MakeMKV is stopped (killed if it ignores the stop), the drive is freed and the job fails with a time-out message. `0` = no limit |
 | `HASH_RIPPED_FILES` | `true` | Record a sha256 of every ripped file in the manifest (about a minute per 30 GB) |
 | `VERIFY_DISC_MATCHES_SCAN` | `true` | Fail a job if the disc in the drive is not the one its scan was taken from |
 | `REQUIRE_CATALOG_DISC` | `true` | A rip must name a disc in the my-media-manager catalog (`catalog_disc_id`) |
@@ -104,8 +106,7 @@ this service and my-media-manager:
 
 - **Inbound:** when it is set, every request except `GET /health` must send
   `Authorization: Bearer <token>`; anything else gets `401`. That includes
-  the built-in UI at `/`, the OpenAPI docs, the SSE log stream and file
-  downloads.
+  `GET /`, the OpenAPI docs, the SSE log stream and file downloads.
 - **Outbound:** every call to `MEDIA_MANAGER_API_URL` (disc catalog,
   `link-source`, `PUT /api/rips/{job_id}`) sends the same header. TMDB and
   LocalAI never receive it.
@@ -120,9 +121,6 @@ openssl rand -hex 32
 Then restart both (`docker compose up -d`). When the token is unset or empty
 the service runs open, as it did before the token existed, and logs a
 `service_token_not_set` warning at startup.
-
-The built-in UI does not send a token, so with the token set it is not
-usable from a browser; use my-media-manager's disc-ripper page instead.
 
 CORS is closed by default: no other origin may call the API from a browser
 unless `CORS_ALLOWED_ORIGINS` lists it. my-media-manager calls the ripper
@@ -153,12 +151,12 @@ Full reference in [docs/API.md](docs/API.md).
 | Files | `GET /jobs/{id}/files/{n}/stream`, `PATCH /jobs/{id}/files/{n}` (rename) |
 | Analysis | `POST /jobs/{id}/analyze`, `GET /jobs/{id}/analysis` |
 | TMDB proxy | `GET /tmdb/search`, `GET /tmdb/{media_type}/{id}`, `GET /tmdb/show/{id}/season/{n}` |
-| Misc | `GET /health`, `GET /` (UI) |
+| Misc | `GET /health`, `GET /` (service name, version, pointers to `/health` and `/docs`) |
 
 ## Using it with my-media-manager
 
-my-media-manager's disc-ripper admin page calls this API to scan discs and
-start jobs. The two meet in two places:
+my-media-manager's Rip page calls this API (through its server-side proxy)
+to scan discs and start jobs. The two meet in these places:
 
 1. **The ingest folder.** Point `INGEST_DIR`/`INGEST_ROOT` at the folder
    my-media-manager watches. Folder and file names carry everything it needs
@@ -179,14 +177,6 @@ python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 pytest                # unit + API tests; no drive or network needed
 python main.py        # run locally on :8083 (needs makemkvcon on PATH to scan)
-```
-
-There is also a small Playwright smoke suite for the UI that runs against a
-live instance:
-
-```bash
-npm install && npx playwright install chromium
-BASE_URL=http://localhost:8083 npm run test:e2e
 ```
 
 ## License

@@ -1,11 +1,9 @@
 import asyncio
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
 
 from api.disc_operations import router as disc_router
 from api.job_operations import router as job_router
@@ -25,8 +23,6 @@ def _migrate_db():
     """Add new columns to existing DB tables without alembic."""
     from sqlalchemy import text
     new_columns = [
-        ("encode_quality", "INTEGER"),
-        ("encode_encoder", "VARCHAR"),
         ("log_path", "TEXT"),
         ("catalog_disc_id", "TEXT"),
         ("title_content_types", "TEXT"),
@@ -118,7 +114,7 @@ app = FastAPI(title="Disc Ripper Service", version="1.0.0", lifespan=lifespan)
 app.add_middleware(ServiceTokenMiddleware)
 
 # No cross-origin browser access unless CORS_ALLOWED_ORIGINS names an origin.
-# my-media-manager reaches this API server-side; the page at / is same-origin.
+# my-media-manager reaches this API server-side and needs no entry.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -135,9 +131,16 @@ app.include_router(job_router)
 app.include_router(tmdb_router)
 
 
-@app.get("/", response_class=HTMLResponse)
-async def ui():
-    return (Path(__file__).parent / "static" / "index.html").read_text()
+@app.get("/")
+async def root():
+    """What this service is. Ripping is driven from my-media-manager's Rip
+    page (or any client of this API); there is no built-in page."""
+    return {
+        "name": "disc-ripper-service",
+        "version": app.version,
+        "health": "/health",
+        "docs": "/docs",
+    }
 
 
 @app.get("/health")

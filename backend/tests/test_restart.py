@@ -105,6 +105,23 @@ def test_interrupted_delivery_fails_honestly_and_keeps_the_rip_folder(make_job):
     assert os.path.isfile(os.path.join(rip_dir, "rip_0001.mkv"))
 
 
+def test_job_left_in_the_old_encoding_status_is_failed_at_startup(make_job):
+    # No current code sets "encoding"; a database from an old version may hold it.
+    job_id = make_job(status="encoding", title="Old Version")
+    assert job_manager.recover_stale_jobs() == 1
+    job = _job(job_id)
+    assert job.status == "failed"
+    assert job.error == INTERRUPTED_RIP_ERROR
+
+
+def test_old_encoding_status_is_still_readable_through_the_api(make_job, client):
+    job_id = make_job(status="encoding", title="Old Version")
+    resp = client.get(f"/jobs/{job_id}")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "encoding"
+    assert any(j["id"] == job_id for j in client.get("/jobs").json())
+
+
 def test_queued_and_finished_jobs_are_left_alone(make_job):
     queued = make_job(status="queued")
     done = make_job(status="done")

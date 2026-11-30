@@ -24,6 +24,9 @@ logger = get_logger(__name__)
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
 
+# Job statuses during which the drive is (or will be) in use by that job.
+DUPLICATE_BLOCKING_STATUSES = ("queued", "ripping")
+
 
 class RenameFileRequest(BaseModel):
     name: str
@@ -144,6 +147,8 @@ async def start_job(req: StartJobRequest):
     if req.imdb_id is not None:
         req.imdb_id = req.imdb_id.strip() or None
 
+    # Only a job that still needs the drive blocks a duplicate. One that is
+    # delivering has finished with the disc, so disc 2 of a set can start.
     with SessionLocal() as db:
         dupe = (
             db.query(RipJob)
@@ -151,7 +156,7 @@ async def start_job(req: StartJobRequest):
                 RipJob.title == req.title,
                 RipJob.year == req.year,
                 RipJob.disc_type == req.disc_type,
-                RipJob.status.in_(("queued", "ripping", "encoding", "delivering")),
+                RipJob.status.in_(DUPLICATE_BLOCKING_STATUSES),
             )
             .first()
         )

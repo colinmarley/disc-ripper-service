@@ -422,8 +422,10 @@ _scan_lock = asyncio.Lock()
 STOP_GRACE_SECONDS = 10
 
 
-async def _stop_process(proc: asyncio.subprocess.Process) -> None:
-    """Stop ``proc`` and wait for it to exit, so it lets go of the drive."""
+async def stop_process(proc: asyncio.subprocess.Process) -> None:
+    """Stop ``proc`` and wait for it to exit, so it lets go of the drive:
+    SIGTERM, then SIGKILL if it is still running after STOP_GRACE_SECONDS.
+    Used for scans and rips alike."""
     try:
         proc.terminate()
     except ProcessLookupError:
@@ -475,7 +477,7 @@ async def scan_disc(min_length: Optional[int] = None) -> dict[str, Any]:
             # A scan that did not finish (timed out, or the request was cancelled) must not
             # leave makemkvcon running: it keeps the drive, and every later scan waits on it.
             if proc is not None and proc.returncode is None:
-                await _stop_process(proc)
+                await stop_process(proc)
 
     output = stdout.decode(errors="replace")
     err_output = stderr.decode(errors="replace")

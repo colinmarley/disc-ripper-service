@@ -42,7 +42,7 @@ def ensure_tables():
 @pytest.fixture(autouse=True)
 def mock_run_worker():
     """Replace the background worker with a no-op so TestClient startup doesn't
-    spawn real MakeMKV/HandBrake subprocesses during tests."""
+    spawn real MakeMKV subprocesses during tests."""
     import asyncio
     from unittest.mock import patch
     from services import job_manager as jm_module

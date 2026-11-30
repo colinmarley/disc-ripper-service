@@ -109,6 +109,29 @@ def test_start_job_duplicate_active_rejected(client, make_job):
     assert "already active" in resp.json()["detail"]
 
 
+@pytest.mark.parametrize("status", ["queued", "ripping"])
+def test_start_job_duplicate_blocked_while_earlier_job_needs_the_drive(client, make_job, status):
+    make_job(status=status, title="Box Set", year=2004, disc_type="dvd")
+    resp = client.post("/jobs/start", json={
+        "disc_type": "dvd", "media_type": "show", "title": "Box Set", "year": 2004,
+        "season": 1, "mkv_title_indices": [0],
+    })
+    assert resp.status_code == 409
+
+
+@pytest.mark.parametrize("status", ["delivering", "done", "failed", "cancelled", "encoding"])
+def test_start_job_not_blocked_once_the_earlier_job_is_off_the_drive(client, make_job, status):
+    # Disc 2 of a set while disc 1 is still being delivered: the drive is free.
+    # ("encoding" is a status only old versions wrote; it must not block either.)
+    make_job(status=status, title="Box Set", year=2004, disc_type="dvd")
+    resp = client.post("/jobs/start", json={
+        "disc_type": "dvd", "media_type": "show", "title": "Box Set", "year": 2004,
+        "season": 1, "mkv_title_indices": [0],
+    })
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "queued"
+
+
 def test_start_job_duplicate_allowed_after_done(client, make_job):
     # A completed job does not block a new one for the same title
     make_job(status="done", title="Inception", year=2010, disc_type="dvd")
