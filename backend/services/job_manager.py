@@ -167,6 +167,9 @@ DURATION_TOLERANCE = 0.02
 
 _MAX_TITLE_MESSAGES = 50
 
+# A job status written only by old versions (there is no encode step now).
+LEGACY_ENCODING_STATUS = "encoding"
+
 INTERRUPTED_RIP_ERROR = (
     "The service restarted during the rip, so the rip could not finish. Retry the job to rip again."
 )
@@ -235,6 +238,17 @@ def _same_filesystem(a: Path, b: Path) -> bool:
         return os.stat(a).st_dev == os.stat(b).st_dev
     except OSError:
         return False
+
+
+def _duration(seconds: float) -> str:
+    """'6h', '1h 30m', '45m' or '20s' for a time-out in an error message."""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    hours, minutes = divmod(seconds // 60, 60)
+    if not hours:
+        return f"{minutes}m"
+    return f"{hours}h {minutes}m" if minutes else f"{hours}h"
 
 
 def _with_margin(n: int) -> int:
@@ -519,6 +533,8 @@ class JobManager:
         # Set by cancel_job for the active job; read by the delivery thread.
         self._cancel_requested = threading.Event()
         self._delivery_begun: set[str] = set()
+        # Background stops started by cancel_job (kept so they are not collected).
+        self._stop_tasks: set[asyncio.Task] = set()
         self._log_subscribers: dict[str, list[asyncio.Queue]] = {}
         self._last_written_progress: dict[str, float] = {}
 
@@ -598,7 +614,9 @@ class JobManager:
         with SessionLocal() as db:
             stale = (
                 db.query(RipJob)
-                .filter(RipJob.status.in_(("ripping", "encoding", "delivering")))
+                # "encoding" is no longer set; a job an old version left in
+                # it is failed like an interrupted rip.
+                .filter(RipJob.status.in_(("ripping", LEGACY_ENCODING_STATUS, "delivering")))
                 .all()
             )
             recovered = [(job.id, job.status, job.rip_dir) for job in stale]
@@ -627,10 +645,7 @@ class JobManager:
             # Stops a delivery between files, or within a copy between chunks.
             self._cancel_requested.set()
         if self._active_job_id == job_id and self._active_proc:
-            try:
-                self._active_proc.terminate()
-            except Exception:
-                pass
+            self._stop_active_proc(self._active_proc)
         with SessionLocal() as db:
             job = db.get(RipJob, job_id)
             if job and job.status in ("queued", "ripping", "delivering"):
@@ -638,6 +653,25 @@ class JobManager:
                 db.commit()
                 return True
         return False
+
+    def _stop_active_proc(self, proc) -> None:
+        """Stop a running makemkvcon: SIGTERM now, SIGKILL if it has not exited
+        after the grace period (``makemkv_service.STOP_GRACE_SECONDS``).
+
+        The stop runs as a background task, so the cancel request returns at
+        once. Called from outside an event loop, only the SIGTERM is sent.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            return
+        task = loop.create_task(makemkv_service.stop_process(proc))
+        self._stop_tasks.add(task)
+        task.add_done_callback(self._stop_tasks.discard)
 
     def subscribe_log(self, job_id: str) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue()
@@ -817,48 +851,65 @@ class JobManager:
 
             parser = RipLineParser()
             wrong_disc: Optional[str] = None
+            rip_timeout = settings.rip_timeout_seconds
+            timed_out = False
 
-            async for raw in proc.stdout:
-                line = raw.decode(errors="replace").rstrip()
-                for out in parser.feed(line):
-                    await log(out)
-                if parser.fraction is not None:
-                    self._set_progress(job_id, ((title_num - 1) + parser.fraction) / total * RIP_PROGRESS_END)
+            try:
+                # One makemkvcon run per title; a hung drive must not hold the
+                # job (and the drive) forever. 0 or less turns the limit off.
+                async with asyncio.timeout(rip_timeout if rip_timeout and rip_timeout > 0 else None):
+                    async for raw in proc.stdout:
+                        line = raw.decode(errors="replace").rstrip()
+                        for out in parser.feed(line):
+                            await log(out)
+                        if parser.fraction is not None:
+                            self._set_progress(job_id, ((title_num - 1) + parser.fraction) / total * RIP_PROGRESS_END)
 
-                # The disc in the drive must be the one this job was set up from.
-                mismatch: Optional[str] = None
-                if wrong_disc is None:
-                    if (
-                        expected_label and parser.drive_label
-                        and parser.drive_label.strip().lower() != expected_label.lower()
-                    ):
-                        mismatch = f"drive reports '{parser.drive_label}', the scan was of '{expected_label}'"
-                    elif expected_added:
-                        unknown = next((t for t in parser.added_titles if t not in expected_added), None)
-                        if unknown:
-                            mismatch = f"the scan has no title matching \"{unknown}\""
-                if mismatch:
-                    if scan_link == "declared":
-                        wrong_disc = mismatch
-                        try:
-                            proc.terminate()
-                        except Exception:
-                            pass
-                    else:
-                        # The scan was only assumed to belong to this job.
-                        await log(
-                            f"[warn] The disc in the drive is not the last scanned disc ({mismatch}) "
-                            "— rip continues without scan data"
-                        )
-                        self._update_field(job_id, scan_id=None, scan_link=None, fingerprint=None)
-                        expected_label, expected_added, scan_durations = "", set(), {}
+                        # The disc in the drive must be the one this job was set up from.
+                        mismatch: Optional[str] = None
+                        if (
+                            expected_label and parser.drive_label
+                            and parser.drive_label.strip().lower() != expected_label.lower()
+                        ):
+                            mismatch = f"drive reports '{parser.drive_label}', the scan was of '{expected_label}'"
+                        elif expected_added:
+                            unknown = next((t for t in parser.added_titles if t not in expected_added), None)
+                            if unknown:
+                                mismatch = f"the scan has no title matching \"{unknown}\""
+                        if mismatch:
+                            if scan_link == "declared":
+                                # Stop reading: the process is stopped (and
+                                # killed if it ignores that) below.
+                                wrong_disc = mismatch
+                                break
+                            # The scan was only assumed to belong to this job.
+                            await log(
+                                f"[warn] The disc in the drive is not the last scanned disc ({mismatch}) "
+                                "— rip continues without scan data"
+                            )
+                            self._update_field(job_id, scan_id=None, scan_link=None, fingerprint=None)
+                            expected_label, expected_added, scan_durations = "", set(), {}
 
-            await proc.wait()
-            self._active_proc = None
+                    if wrong_disc is None:
+                        await proc.wait()
+            except TimeoutError:
+                timed_out = True
+            finally:
+                # Whatever ended the read (wrong disc, time-out, cancel, an
+                # error), makemkvcon must not keep running and hold the drive.
+                if wrong_disc is not None or proc.returncode is None:
+                    await makemkv_service.stop_process(proc)
+                self._active_proc = None
             finished_at = datetime.utcnow()
 
             if self._job_status(job_id) == "cancelled":
                 raise asyncio.CancelledError()
+            if timed_out:
+                raise RuntimeError(
+                    f"The rip of title {title_num}/{total} (disc index {idx}) timed out after "
+                    f"{_duration(rip_timeout)} (RIP_TIMEOUT_SECONDS). MakeMKV was stopped, so the drive "
+                    "is free again. A scratched or dirty disc is the usual cause: clean it and retry."
+                )
             if wrong_disc is not None:
                 raise RuntimeError(
                     "The disc in the drive is not the disc this job was configured from "

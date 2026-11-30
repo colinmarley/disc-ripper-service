@@ -37,9 +37,9 @@ mount of the disc and is the same on every scan of the same pressing.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/jobs/start` | Create and enqueue a rip job. `409` if a job with the same title+year+disc_type is already active. See [Request body](#start-job-request-body) below. |
+| POST | `/jobs/start` | Create and enqueue a rip job. `409` if a job with the same title+year+disc_type is still `queued` or `ripping`; a job that is `delivering` (or finished) does not block, so disc 2 of a set can start while disc 1 is delivered. See [Request body](#start-job-request-body) below. |
 | POST | `/jobs/{id}/retry` | Clone a failed/cancelled job's config into a new queued job |
-| POST | `/jobs/{id}/stop` | Cancel a queued/running job |
+| POST | `/jobs/{id}/stop` | Cancel a queued/running job. A running `makemkvcon` is sent SIGTERM and killed if it has not exited within 10 s |
 | GET | `/jobs` | List jobs, optional `?status=` filter |
 | GET | `/jobs/{id}` | Job detail |
 | GET | `/jobs/{id}/files/{file_index}/stream` | Stream a delivered output file (range-request support, for in-browser preview) |
@@ -155,4 +155,4 @@ Returns `503` if `TMDB_API_KEY` isn't configured, `502` if the upstream TMDB req
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/health` | `{"status": "ok"}`. Never needs the token |
-| GET | `/` | The plain-JS static UI (`backend/static/index.html`). Needs the token when one is set, and the page itself sends none |
+| GET | `/` | `{"name": "disc-ripper-service", "version": "...", "health": "/health", "docs": "/docs"}`. Needs the token when one is set |

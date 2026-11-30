@@ -32,7 +32,8 @@ class RipJob(Base):
 
     # Job state
     status: Mapped[str] = mapped_column(String, default="queued")
-    # queued | ripping | encoding | delivering | done | failed | cancelled
+    # queued | ripping | delivering | done | failed | cancelled
+    # (databases from old versions may hold "encoding"; startup fails such a job)
     progress: Mapped[float] = mapped_column(Float, default=0.0)
     error: Mapped[str] = mapped_column(Text, nullable=True)
 

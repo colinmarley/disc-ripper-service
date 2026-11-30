@@ -78,5 +78,5 @@ async def test_a_process_that_ignores_sigterm_is_killed(monkeypatch):
     monkeypatch.setattr(makemkv_service, "STOP_GRACE_SECONDS", 0.2)
     proc = await REAL_EXEC(sys.executable, "-c", "import time; time.sleep(120)")
     with patch.object(proc, "terminate", lambda: None):  # behaves as if SIGTERM were ignored
-        await makemkv_service._stop_process(proc)
+        await makemkv_service.stop_process(proc)
     assert proc.returncode is not None

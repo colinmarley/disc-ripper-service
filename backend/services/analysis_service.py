@@ -16,7 +16,7 @@ from db.models import JobAnalysis, RipJob
 
 _SYSTEM_PROMPT = (
     "You are an expert at diagnosing failures in disc ripping pipelines. "
-    "You analyze logs from MakeMKV (disc ripping) and HandBrakeCLI/ffmpeg (video encoding). "
+    "You analyze logs from MakeMKV (disc ripping) and ffmpeg (probing files, cropping letterboxed DVDs). "
     "Respond ONLY with valid JSON matching the exact structure requested. No prose outside the JSON."
 )
 

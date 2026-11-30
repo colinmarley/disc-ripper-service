@@ -93,7 +93,7 @@ def test_every_route_except_health_requires_token(token, client):
 
 
 @pytest.mark.parametrize("path", [
-    "/",                       # built-in HTML page
+    "/",                       # service description
     "/docs", "/redoc", "/openapi.json",
     "/jobs/1/log",             # SSE stream
     "/jobs/1/files/0/stream",  # file download
@@ -101,8 +101,18 @@ def test_every_route_except_health_requires_token(token, client):
     "/no-such-route",          # anything added later
     "/health/",                # only the exact /health is open
 ])
-def test_ui_docs_streams_and_unknown_paths_are_protected(token, client, path):
+def test_root_docs_streams_and_unknown_paths_are_protected(token, client, path):
     assert client.get(path).status_code == 401
+
+
+def test_root_describes_the_service_with_the_token(token, client):
+    resp = client.get("/", headers=AUTH)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("application/json")
+    body = resp.json()
+    assert body["name"] == "disc-ripper-service"
+    assert body["version"]
+    assert body["health"] == "/health" and body["docs"] == "/docs"
 
 
 def test_rejected_post_does_not_reach_the_route(token, client):

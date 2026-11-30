@@ -14,7 +14,6 @@ class Settings(BaseSettings):
 
     # Tool paths
     makemkvcon_path: str = Field(default="makemkvcon", validation_alias="MAKEMKVCON_PATH")
-    handbrake_path: str = Field(default="HandBrakeCLI", validation_alias="HANDBRAKE_PATH")
     ffmpeg_path: str = Field(default="ffmpeg", validation_alias="FFMPEG_PATH")
     ffprobe_path: str = Field(default="ffprobe", validation_alias="FFPROBE_PATH")
 
@@ -23,6 +22,11 @@ class Settings(BaseSettings):
 
     # Seconds to wait for `makemkvcon info` (Blu-ray scans can take minutes)
     scan_timeout_seconds: int = Field(default=300, validation_alias="SCAN_TIMEOUT_SECONDS")
+
+    # Seconds one title's `makemkvcon mkv` run may take before it is stopped
+    # and the job fails. Generous: a Blu-ray title takes well under an hour on
+    # a healthy disc, a damaged one can crawl for hours. 0 turns it off.
+    rip_timeout_seconds: int = Field(default=6 * 3600, validation_alias="RIP_TIMEOUT_SECONDS")
 
     # Compute a sha256 of every ripped file before delivery (adds roughly a
     # minute per 30 GB title on NVMe).
@@ -84,8 +88,8 @@ class Settings(BaseSettings):
     ripper_service_token: str = Field(default="", validation_alias="RIPPER_SERVICE_TOKEN")
 
     # Comma-separated origins allowed to call this API from a browser on
-    # another origin. Empty (the default) allows none; the built-in page at /
-    # is same-origin and needs no entry.
+    # another origin. Empty (the default) allows none; my-media-manager calls
+    # this API server-side and needs no entry.
     cors_allowed_origins: str = Field(default="", validation_alias="CORS_ALLOWED_ORIGINS")
 
     @property
@@ -99,6 +103,9 @@ class Settings(BaseSettings):
 
     class Config:
         env_file = ".env"
+        # A .env that still names a removed setting (HANDBRAKE_PATH) must not
+        # stop the service starting.
+        extra = "ignore"
 
 
 settings = Settings()

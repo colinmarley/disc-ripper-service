@@ -2,7 +2,7 @@
 Shared service token (RIPPER_SERVICE_TOKEN), checked on every inbound request.
 
 This is ASGI middleware rather than a router dependency so that anything the
-app serves is covered by default: every router, the page at /, the OpenAPI
+app serves is covered by default: every router, the description at /, the OpenAPI
 docs, SSE streams, file downloads, unknown paths, and any route or mount
 added later. Only the paths in OPEN_PATHS skip the check.
 
