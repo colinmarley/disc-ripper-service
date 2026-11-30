@@ -173,10 +173,15 @@ LEGACY_ENCODING_STATUS = "encoding"
 INTERRUPTED_RIP_ERROR = (
     "The service restarted during the rip, so the rip could not finish. Retry the job to rip again."
 )
-INTERRUPTED_DELIVERY_ERROR = (
-    "The service restarted during delivery. Some files may already be in the ingest folder "
-    "and the rest are still in the rip folder; check both before retrying."
+INTERRUPTED_DELIVERY_ERROR = "The service restarted during delivery and the delivery could not be resumed"
+_INTERRUPTED_DELIVERY_ADVICE = (
+    "Files already delivered stay in the ingest folder and any others are still in the "
+    "rip folder; check both before retrying."
 )
+
+
+def _interrupted_delivery_error(problems: list[str]) -> str:
+    return f"{INTERRUPTED_DELIVERY_ERROR}: {'; '.join(problems)}. {_INTERRUPTED_DELIVERY_ADVICE}"
 
 
 def _names_in(folder: Path) -> set[str]:
@@ -412,6 +417,121 @@ def _unique_dest_name(dest_dir: Path, name: str, taken: set[str]) -> str:
         n += 1
 
 
+# ── Resuming a delivery ─────────────────────────────────────────────────────
+#
+# Each ripped file's RipTitle row records where it came from (rip_path), where
+# it goes (dest_path, written for every file before the first one moves) and
+# whether it got there (status "delivered"). After a restart, that and what is
+# on disk say what is left to do for each file:
+#
+#   keep     it is complete at its destination (or the row says delivered and
+#            the library has already taken it from the ingest folder)
+#   promote  the rename into the temp name finished but the final rename did
+#            not: the complete temp file is renamed to the destination
+#   deliver  it is still in the rip folder: any partial temp copy is removed
+#            and the file is delivered as usual
+#
+# Anything else (a file in neither place, a destination that does not match
+# the rip) means the state cannot be trusted, and the job fails.
+
+_PARTIAL_TAIL = re.compile(r"[0-9a-f]{8}\.partial")
+
+# The RipTitle statuses a delivery works through (a resumed one meets both).
+_DELIVERABLE = ("ripped", "delivered")
+
+
+def _partials_for(dest: Path) -> list[Path]:
+    """Temporary files ``_deliver_file`` left for ``dest`` (by the folder listing)."""
+    prefix = f".{dest.stem}."
+    try:
+        names = os.listdir(dest.parent)
+    except OSError:
+        return []
+    return sorted(
+        dest.parent / n for n in names
+        if n.startswith(prefix) and _PARTIAL_TAIL.fullmatch(n[len(prefix):])
+    )
+
+
+def _resume_action(row: RipTitle, check_hash: bool) -> tuple[str, Optional[Path], Optional[str]]:
+    """What resuming should do with one file: (action, path, problem).
+
+    ``action`` is keep | promote | deliver, or "fail" with ``problem`` saying
+    why. ``path`` is the temp file to promote. With ``check_hash`` a file
+    found complete is also hashed against the recorded sha256 (blocking, can
+    take minutes: run it in a thread); without it only names and sizes are
+    read, which is cheap enough for startup.
+    """
+    src = Path(row.rip_path)
+    src_here = src.is_file()
+    dest = Path(row.dest_path) if row.dest_path else None
+    expected = row.size_bytes if row.size_bytes is not None else (_file_size(src) if src_here else None)
+
+    def mismatch(path: Path) -> Optional[str]:
+        """Why ``path`` is not the ripped file, or None when it is."""
+        if expected is None:
+            return "no size was recorded to check it against"
+        size = _file_size(path)
+        if size != expected:
+            return f"it is {size} bytes, the rip was {expected}"
+        if check_hash and row.sha256:
+            try:
+                if probe_service.sha256_file(str(path)) != row.sha256:
+                    return "its sha256 differs from the rip's"
+            except OSError as exc:
+                return f"it could not be read ({exc})"
+        return None
+
+    if dest is None:
+        # Destinations are all recorded before the first file moves, so none moved yet.
+        if src_here:
+            return "deliver", None, None
+        return "fail", None, f"{src.name} is not in the rip folder"
+
+    if dest.name.lower() in _names_in(dest.parent):
+        why = mismatch(dest)
+        if why is None:
+            return "keep", None, None
+        return "fail", None, f"{dest.name} in the ingest folder does not match the rip ({why})"
+
+    if row.status == "delivered":
+        # Recorded as delivered and gone from the ingest folder: the library took it.
+        return "keep", None, None
+
+    if src_here:
+        return "deliver", None, None
+
+    # The file was renamed out of the rip folder: it is the temp file, if anywhere.
+    for partial in _partials_for(dest):
+        if mismatch(partial) is None:
+            return "promote", partial, None
+    return "fail", None, (
+        f"{src.name} is in neither the rip folder nor the ingest folder as {dest.name} "
+        "(the library may already have taken it, or it was lost)"
+    )
+
+
+def _resume_plan(rows: list[RipTitle], check_hash: bool) -> tuple[dict[int, tuple[str, Optional[Path]]], list[str]]:
+    """``_resume_action`` for every row: ({row id: (action, path)}, problems)."""
+    actions: dict[int, tuple[str, Optional[Path]]] = {}
+    problems: list[str] = []
+    if not rows:
+        problems.append("no ripped files are recorded for the job")
+    for row in rows:
+        action, path, problem = _resume_action(row, check_hash)
+        if problem:
+            problems.append(problem)
+        else:
+            actions[row.id] = (action, path)
+    return actions, problems
+
+
+def _failed_titles_note(rows: list[RipTitle], total: int) -> Optional[str]:
+    """The rip's own "N of M title(s) failed" note, rebuilt from its rows."""
+    failed = [f"{r.title_index} ({r.error})" for r in rows if r.status == "failed"]
+    return f"{len(failed)} of {total} title(s) failed: {', '.join(failed)}" if failed else None
+
+
 class RipLineParser:
     """Turns makemkvcon robot-mode output for one title into log lines,
     progress and per-title facts (read errors, drive label, messages)."""
@@ -602,14 +722,18 @@ class JobManager:
             return q.all()
 
     def recover_stale_jobs(self) -> int:
-        """Fail any jobs left in active states from a previous run.
+        """Deal with the jobs a previous run left in active states.
 
         Called at startup, before the worker starts (which then picks up the
         jobs still queued). A rip cannot be resumed: the job fails and its
-        partial rip folder is removed, so a retry starts clean. A delivery is
-        not resumed either: the job fails, saying that some files may already
-        be in the ingest folder, and the rip folder (with the files not yet
-        moved) is kept for whoever sorts it out.
+        partial rip folder is removed, so a retry starts clean.
+
+        A delivery is resumed when every ripped file can still be found (in
+        the rip folder, at its destination, or as the temp file of its final
+        rename): the job is queued again to run delivery only, through the
+        worker. Only names and sizes are checked here, so startup stays fast;
+        the worker hashes what it keeps before it moves anything. Otherwise
+        the job fails with what is missing, and the rip folder is kept.
         """
         with SessionLocal() as db:
             stale = (
@@ -619,26 +743,78 @@ class JobManager:
                 .filter(RipJob.status.in_(("ripping", LEGACY_ENCODING_STATUS, "delivering")))
                 .all()
             )
-            recovered = [(job.id, job.status, job.rip_dir) for job in stale]
+            recovered = []  # (job id, previous status, rip dir, outcome, log note)
             for job in stale:
-                if job.status == "delivering":
-                    job.error = INTERRUPTED_DELIVERY_ERROR
+                previous = job.status
+                if previous == "delivering":
+                    rows = (
+                        db.query(RipTitle)
+                        .filter(RipTitle.job_id == job.id, RipTitle.status.in_(_DELIVERABLE),
+                                RipTitle.rip_path.isnot(None))
+                        .order_by(RipTitle.id).all()
+                    )
+                    try:
+                        _, problems = _resume_plan(rows, check_hash=False)
+                    except Exception as exc:  # recovery must not stop the service starting
+                        problems = [f"the files could not be checked ({exc})"]
+                    if not problems:
+                        all_rows = db.query(RipTitle).filter(RipTitle.job_id == job.id).all()
+                        job.status = "queued"
+                        job.resume_delivery = True
+                        job.error = _failed_titles_note(all_rows, len(job.mkv_title_indices or []))
+                        job.updated_at = datetime.utcnow()
+                        recovered.append((
+                            job.id, previous, job.rip_dir, "resumed",
+                            "[deliver] The service restarted during delivery; the delivery will "
+                            "resume (the disc is not ripped again)",
+                        ))
+                        continue
+                    job.error = _interrupted_delivery_error(problems)
                 else:
                     job.error = INTERRUPTED_RIP_ERROR
                 job.status = "failed"
                 job.updated_at = datetime.utcnow()
+                recovered.append((job.id, previous, job.rip_dir, "failed", f"[ERROR] {job.error}"))
             db.commit()
 
-        for job_id, previous, rip_dir in recovered:
-            note = "[ERROR] " + (INTERRUPTED_DELIVERY_ERROR if previous == "delivering" else INTERRUPTED_RIP_ERROR)
+        for job_id, previous, rip_dir, outcome, note in recovered:
             try:
                 self._append_log(job_id, note)
                 if previous != "delivering" and _remove_rip_dir(rip_dir, job_id):
                     self._append_log(job_id, f"[rip] Removed the unfinished rip folder: {rip_dir}")
             except Exception as exc:  # recovery must not stop the service starting
                 logger.warning("stale_job_cleanup_failed", job_id=job_id, error=str(exc))
-            self._write_terminal_manifest(job_id, "failed")
+            if outcome == "resumed":
+                logger.warning("interrupted_delivery_resumed", job_id=job_id)
+            else:
+                self._write_terminal_manifest(job_id, "failed")
         return len(recovered)
+
+    def redeliverable(self, job_id: str) -> bool:
+        """A job that failed during delivery and whose files not yet delivered
+        are all still in the rip folder: a retry needs to deliver, not rip."""
+        job = self.get_job(job_id)
+        if job is None or job.status != "failed" or job.delivery_started_at is None:
+            return False
+        rows = [r for r in self._rip_titles(job_id) if r.status in _DELIVERABLE and r.rip_path]
+        if not rows:
+            return False
+        return all(r.status == "delivered" or Path(r.rip_path).is_file() for r in rows)
+
+    def requeue_delivery(self, job_id: str) -> RipJob:
+        """Queue a failed job again to run delivery only (see ``redeliverable``)."""
+        rows = self._rip_titles(job_id)
+        with SessionLocal() as db:
+            job = db.get(RipJob, job_id)
+            job.status = "queued"
+            job.resume_delivery = True
+            job.error = _failed_titles_note(rows, len(job.mkv_title_indices or []))
+            job.updated_at = datetime.utcnow()
+            db.commit()
+            db.refresh(job)
+        self._append_log(job_id, "[deliver] Retry: the rip is still in the rip folder, so only delivery runs again")
+        self._new_job_event.set()
+        return job
 
     def cancel_job(self, job_id: str) -> bool:
         if self._active_job_id == job_id:
@@ -741,9 +917,17 @@ class JobManager:
             for q in list(self._log_subscribers.get(job_id, [])):
                 await q.put(line)
 
+        job = self.get_job(job_id)
+        resume = bool(job is not None and job.resume_delivery)
+        if resume:
+            # The rip folder holds the finished rip: nothing below may remove
+            # it, even a cancel that lands before delivery starts.
+            self._delivery_begun.add(job_id)
+
         try:
-            await self._run_rip(job_id, log)
-            await self._run_deliver(job_id, log)
+            if not resume:
+                await self._run_rip(job_id, log)
+            await self._run_deliver(job_id, log, resume=resume)
         except (asyncio.CancelledError, JobCancelled):
             self._set_status(job_id, "cancelled")
             await self._discard_unfinished_rip(job_id, log)
@@ -1050,7 +1234,11 @@ class JobManager:
     def _cancel_wanted(self, job_id: str, cancel: threading.Event) -> bool:
         return cancel.is_set() or self._job_status(job_id) == "cancelled"
 
-    async def _run_deliver(self, job_id: str, log):
+    async def _run_deliver(self, job_id: str, log, resume: bool = False):
+        """Deliver the ripped files. With ``resume``, a delivery that was
+        interrupted (or failed) before: files already at their destination are
+        kept, and only the rest are moved, under the names planned the first
+        time (see ``_resume_action``)."""
         cancel = self._cancel_event(job_id)
         # A cancel that arrived after the last title (while it was hashed or
         # cropped) must not be overwritten by "delivering".
@@ -1060,6 +1248,8 @@ class JobManager:
         # From here on a failed or cancelled job keeps its rip dir: it holds
         # the only copy of every file not yet moved.
         self._delivery_begun.add(job_id)
+        # Cleared only now: a restart from here on finds the job "delivering".
+        self._update_field(job_id, delivery_started_at=datetime.utcnow(), resume_delivery=False)
         title_dir = Path(settings.ingest_root) / _ingest_folder_name(job)
         dest_dir = title_dir
         if job.media_type == "show" and job.season is not None:
@@ -1068,7 +1258,7 @@ class JobManager:
         await log(f"[deliver] Destination: {dest_dir}")
 
         rows = self._rip_titles(job_id)
-        if not rows:
+        if not rows and not resume:
             # No per-title records (job ripped by an older version): fall back
             # to pairing the rip dir's files with the selected titles in order.
             for i, src in enumerate(sorted(Path(job.rip_dir).glob("*.mkv"))):
@@ -1079,24 +1269,51 @@ class JobManager:
                 )
             rows = self._rip_titles(job_id)
 
-        ripped = [r for r in rows if r.status == "ripped" and r.rip_path]
-        sizes = {row.id: _file_size(Path(row.rip_path)) for row in ripped}
+        ripped = [r for r in rows if r.status in _DELIVERABLE and r.rip_path]
+        actions: dict[int, tuple[str, Optional[Path]]] = {}
+        if resume:
+            await log("[deliver] Resuming delivery: checking which files are already delivered")
+            # Hashing what is kept can take minutes: off the event loop.
+            actions, problems = await asyncio.to_thread(_resume_plan, ripped, True)
+            if problems:
+                raise RuntimeError(f"The delivery cannot be resumed: {'; '.join(problems)}")
+            for row in ripped:
+                action, path = actions[row.id]
+                if action == "keep":
+                    await log(f"[deliver] Already delivered: {Path(row.dest_path).name}")
+                elif action == "promote":
+                    await log(f"[deliver] Complete in its temp file: {path.name}")
+                elif row.dest_path:
+                    await log(f"[deliver] Still to deliver: {Path(row.rip_path).name}")
+
+        def _expected_size(row: RipTitle) -> int:
+            if row.size_bytes is not None and actions.get(row.id, ("deliver",))[0] != "deliver":
+                return row.size_bytes
+            return _file_size(Path(row.rip_path))
+
+        sizes = {row.id: _expected_size(row) for row in ripped}
         total_bytes = sum(sizes.values())
+        to_move = [r for r in ripped if actions.get(r.id, ("deliver",))[0] == "deliver"]
 
         # Fail before anything is written to the share if the files cannot fit.
-        if ripped and not _same_filesystem(Path(ripped[0].rip_path).parent, dest_dir):
-            need = _with_margin(total_bytes)
+        if to_move and not _same_filesystem(Path(to_move[0].rip_path).parent, dest_dir):
+            need = _with_margin(sum(sizes[r.id] for r in to_move))
             free = _free_bytes(dest_dir)
             if free is not None and free < need:
                 raise RuntimeError(
                     f"Not enough free space in the ingest folder: about {_gb(need)} needed for "
-                    f"{len(ripped)} file(s), {_gb(free)} free."
+                    f"{len(to_move)} file(s), {_gb(free)} free."
                 )
         dest_dir.mkdir(parents=True, exist_ok=True)
 
-        planned = self._plan_destinations(job, ripped, dest_dir)
-        for row in ripped:
-            self._update_rip_title(row.id, dest_path=str(planned[row.id]))
+        if resume and all(r.dest_path for r in ripped):
+            # The names chosen the first time: planning again would see this
+            # job's own delivered files and call for "Copy 2" names.
+            planned = {r.id: Path(r.dest_path) for r in ripped}
+        else:
+            planned = self._plan_destinations(job, ripped, dest_dir)
+            for row in ripped:
+                self._update_rip_title(row.id, dest_path=str(planned[row.id]))
 
         # The manifest goes into the folder before any file does, so whatever
         # watches the folder can always find the record for a file it sees.
@@ -1107,8 +1324,11 @@ class JobManager:
         else:
             await log("[deliver] Warning: could not write the manifest into the delivery folder")
 
-        # Tell the library which files are coming before the first one lands.
-        if await self.sync_library(job_id):
+        # Tell the library which files are coming before the first one lands
+        # (a resumed delivery did that before the restart, if it got through).
+        if resume and (not to_move or job.library_sync_state == "synced"):
+            pass
+        elif await self.sync_library(job_id):
             await log("[deliver] Rip record registered with my-media-manager")
         else:
             await log("[deliver] my-media-manager did not take the rip record yet — will retry after delivery")
@@ -1119,10 +1339,30 @@ class JobManager:
         delivered = []
         for row in ripped:
             src_path, dest_file = Path(row.rip_path), planned[row.id]
+            action, partial = actions.get(row.id, ("deliver", None))
+            if action == "keep":
+                moved_before += sizes[row.id]
+                if row.status != "delivered":
+                    self._update_rip_title(row.id, status="delivered")
+                delivered.append(str(dest_file))
+                continue
             try:
                 # Safe point: between files.
                 if self._cancel_wanted(job_id, cancel):
                     raise JobCancelled()
+                if action == "promote":
+                    await log(f"[deliver] Finishing {partial.name} → {dest_file.name}")
+                    await asyncio.to_thread(os.replace, partial, dest_file)
+                    moved_before += sizes[row.id]
+                    self._set_progress(job_id, _delivery_progress(moved_before, total_bytes))
+                    self._update_rip_title(row.id, status="delivered")
+                    delivered.append(str(dest_file))
+                    continue
+                if resume:
+                    # A copy cut off by the restart: start it again from the rip folder.
+                    for stale_tmp in await asyncio.to_thread(_partials_for, dest_file):
+                        await asyncio.to_thread(stale_tmp.unlink, True)
+                        await log(f"[deliver] Removed an unfinished copy: {stale_tmp.name}")
                 await log(f"[deliver] Moving {src_path.name} → {dest_file.name}")
                 # A multi-GB copy to the share must not stall the event loop
                 # (health checks, progress polling, cancel requests). A cancel

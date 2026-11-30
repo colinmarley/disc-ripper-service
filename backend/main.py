@@ -37,6 +37,8 @@ def _migrate_db():
         ("manifest_path", "TEXT"),
         ("library_sync_state", "VARCHAR"),
         ("library_sync_error", "TEXT"),
+        ("delivery_started_at", "DATETIME"),
+        ("resume_delivery", "BOOLEAN"),
     ]
     with engine.connect() as conn:
         existing = {

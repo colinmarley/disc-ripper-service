@@ -92,7 +92,9 @@ def test_interrupted_rip_fails_and_its_partial_rip_is_removed(make_job):
     assert INTERRUPTED_RIP_ERROR in job.log
 
 
-def test_interrupted_delivery_fails_honestly_and_keeps_the_rip_folder(make_job):
+def test_interrupted_delivery_without_file_records_fails_and_keeps_the_rip_folder(make_job):
+    """No per-title records: nothing says what was delivered, so no resume
+    (resuming is covered in test_resume_delivery)."""
     job_id = make_job(status="delivering", title="Restarted")
     rip_dir = _job_rip_dir(job_id)
     job_manager._update_field(job_id, rip_dir=rip_dir)
@@ -100,7 +102,8 @@ def test_interrupted_delivery_fails_honestly_and_keeps_the_rip_folder(make_job):
     assert job_manager.recover_stale_jobs() == 1
     job = _job(job_id)
     assert job.status == "failed"
-    assert job.error == INTERRUPTED_DELIVERY_ERROR
+    assert job.error.startswith(INTERRUPTED_DELIVERY_ERROR)
+    assert "no ripped files are recorded" in job.error
     assert "ingest folder" in job.error
     assert os.path.isfile(os.path.join(rip_dir, "rip_0001.mkv"))
 
