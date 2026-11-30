@@ -25,6 +25,20 @@ _TIMEOUT = 10.0
 _RIP_RECORD_TIMEOUT = 30.0
 
 
+def _auth_headers() -> dict[str, str]:
+    """The shared service token for my-media-manager, when one is set.
+
+    Only calls to MEDIA_MANAGER_API_URL send it (never TMDB or LocalAI).
+    """
+    token = settings.service_token
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _client(timeout: float = _TIMEOUT) -> httpx.AsyncClient:
+    """An HTTP client for my-media-manager that carries the service token."""
+    return httpx.AsyncClient(timeout=timeout, headers=_auth_headers())
+
+
 async def search_discs(title: str | None = None, barcode: str | None = None) -> list[dict]:
     """Look up existing catalog discs by title and/or barcode."""
     if not title and not barcode:
@@ -38,7 +52,7 @@ async def search_discs(title: str | None = None, barcode: str | None = None) -> 
 
     url = f"{settings.media_manager_api_url}/api/catalog/discs/search"
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with _client() as client:
             response = await client.get(url, params=params)
             response.raise_for_status()
             return response.json()
@@ -51,7 +65,7 @@ async def get_disc(disc_id: str) -> dict | None:
     """Fetch a single disc's catalog record, or None if not found/unreachable."""
     url = f"{settings.media_manager_api_url}/api/catalog/discs/{disc_id}"
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with _client() as client:
             response = await client.get(url)
             if response.status_code == 404:
                 return None
@@ -69,7 +83,7 @@ async def create_disc(body: dict) -> dict:
     requested actually succeeded.
     """
     url = f"{settings.media_manager_api_url}/api/catalog/discs"
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+    async with _client() as client:
         response = await client.post(url, json=body)
         response.raise_for_status()
         return response.json()
@@ -88,7 +102,7 @@ async def link_delivered_files(file_paths: list[str], disc_id: str) -> bool:
     """
     url = f"{settings.media_manager_api_url}/api/catalog/link-source"
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with _client() as client:
             response = await client.post(url, json={"filePaths": file_paths, "discId": disc_id})
             response.raise_for_status()
             return True
@@ -105,7 +119,7 @@ async def check_disc(disc_id: str) -> str:
     """
     url = f"{settings.media_manager_api_url}/api/catalog/discs/{disc_id}"
     try:
-        async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+        async with _client() as client:
             response = await client.get(url)
     except httpx.HTTPError as exc:
         logger.warning("catalog_check_disc_failed", disc_id=disc_id, error=str(exc))
@@ -127,7 +141,7 @@ async def put_rip_record(job_id: str, manifest: dict) -> tuple[bool, str | None]
     """
     url = f"{settings.media_manager_api_url}/api/rips/{job_id}"
     try:
-        async with httpx.AsyncClient(timeout=_RIP_RECORD_TIMEOUT) as client:
+        async with _client(_RIP_RECORD_TIMEOUT) as client:
             response = await client.put(url, json=manifest)
     except httpx.HTTPError as exc:
         return False, f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
