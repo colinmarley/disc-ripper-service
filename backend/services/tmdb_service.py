@@ -8,6 +8,8 @@ the eventual UI component is familiar, but keeps the API key server-side
 (TMDB_API_KEY env var) rather than exposing it to the browser.
 """
 
+import re
+
 import httpx
 
 from config.settings import settings
@@ -24,6 +26,21 @@ _TIMEOUT = 10.0
 
 class TmdbNotConfigured(Exception):
     pass
+
+
+_API_KEY_PARAM = re.compile(r"(api_key=)[^&\s'\"]+")
+
+
+def redact_api_key(text: str) -> str:
+    """
+    Mask the TMDB key in text derived from a request, such as str() of an
+    httpx.HTTPStatusError, whose message carries the full URL with its query
+    string. Masks any api_key= value and any literal copy of the configured key.
+    """
+    text = _API_KEY_PARAM.sub(r"\1[REDACTED]", text)
+    if settings.tmdb_api_key:
+        text = text.replace(settings.tmdb_api_key, "[REDACTED]")
+    return text
 
 
 def _require_api_key() -> str:
