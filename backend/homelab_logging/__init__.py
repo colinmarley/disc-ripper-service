@@ -20,6 +20,12 @@ __all__ = ["setup_logging", "get_logger", "CorrelationMiddleware", "LoggingConfi
 
 _config: LoggingConfig | None = None
 
+# HTTP client libraries whose INFO lines carry full request URLs, query string
+# included ("HTTP Request: GET https://...?api_key=..."). Held at WARNING so
+# credentials sent as query parameters never reach the logs; their warnings
+# and errors still do.
+QUIET_HTTP_LOGGERS = ("httpx", "httpcore")
+
 
 def _inject_request_context(logger, method_name, event_dict):
     """structlog processor: pull correlation_id and session_id from contextvars."""
@@ -69,6 +75,9 @@ def setup_logging(config: LoggingConfig | None = None) -> None:
     root = logging.getLogger()
     root.handlers = [handler]
     root.setLevel(_config.log_level.upper())
+
+    for name in QUIET_HTTP_LOGGERS:
+        logging.getLogger(name).setLevel(max(logging.WARNING, root.level))
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

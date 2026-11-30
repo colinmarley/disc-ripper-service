@@ -5,6 +5,11 @@ from services import tmdb_service
 router = APIRouter(prefix="/tmdb", tags=["TMDB"])
 
 
+def _failure_detail(exc: Exception) -> str:
+    # httpx.HTTPStatusError's message includes the request URL, api_key and all.
+    return f"TMDB request failed: {tmdb_service.redact_api_key(str(exc))}"
+
+
 @router.get("/search")
 async def search(
     query: str = Query(..., min_length=1),
@@ -17,7 +22,7 @@ async def search(
     except tmdb_service.TmdbNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"TMDB request failed: {exc}")
+        raise HTTPException(status_code=502, detail=_failure_detail(exc))
 
 
 @router.get("/{media_type}/{tmdb_id}")
@@ -29,7 +34,7 @@ async def get_details(media_type: str, tmdb_id: int):
     except tmdb_service.TmdbNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"TMDB request failed: {exc}")
+        raise HTTPException(status_code=502, detail=_failure_detail(exc))
 
 
 @router.get("/show/{series_id}/season/{season_number}")
@@ -39,4 +44,4 @@ async def get_season(series_id: int, season_number: int):
     except tmdb_service.TmdbNotConfigured as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"TMDB request failed: {exc}")
+        raise HTTPException(status_code=502, detail=_failure_detail(exc))
