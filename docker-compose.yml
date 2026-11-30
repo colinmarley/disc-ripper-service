@@ -41,6 +41,8 @@ services:
       LOCALAI_API_KEY: "${LOCALAI_API_KEY:-}"
       LOCALAI_ANALYSIS_MODEL: ${LOCALAI_ANALYSIS_MODEL:-qwen2.5-14b}
       MEDIA_MANAGER_API_URL: ${MEDIA_MANAGER_API_URL:-http://localhost:8082}
+      RIPPER_SERVICE_TOKEN: "${RIPPER_SERVICE_TOKEN:-}"
+      CORS_ALLOWED_ORIGINS: "${CORS_ALLOWED_ORIGINS:-}"
       HOST_ID: ${HOST_ID:-disc-ripper}
       LOG_PROJECT: disc-ripper-service
       LOG_SERVICE: backend

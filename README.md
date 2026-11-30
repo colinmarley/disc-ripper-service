@@ -90,10 +90,43 @@ Defaults are container paths.
 | `MEDIA_MANAGER_API_URL` | `http://localhost:8082` | my-media-manager backend, for disc-catalog search/create/link |
 | `TMDB_API_KEY` | *(empty)* | TMDB v3 key; unset → `503` on `/tmdb/*` |
 | `TMDB_BASE_URL` | `https://api.themoviedb.org/3` | TMDB API base |
+| `RIPPER_SERVICE_TOKEN` | *(empty)* | Shared secret with my-media-manager; see [Service token](#service-token). Empty = no auth |
+| `CORS_ALLOWED_ORIGINS` | *(empty)* | Comma-separated origins allowed cross-origin browser access. Empty = none |
 
 Logging (`backend/homelab_logging/config.py`): `HOST_ID`, `LOG_PROJECT`,
 `LOG_SERVICE`, `LOG_LEVEL` (default `INFO`), `LOG_FORMAT` (`json` default, or
 `console`). Logs are structured JSON on stdout.
+
+### Service token
+
+`RIPPER_SERVICE_TOKEN` is one shared secret used in both directions between
+this service and my-media-manager:
+
+- **Inbound:** when it is set, every request except `GET /health` must send
+  `Authorization: Bearer <token>`; anything else gets `401`. That includes
+  the built-in UI at `/`, the OpenAPI docs, the SSE log stream and file
+  downloads.
+- **Outbound:** every call to `MEDIA_MANAGER_API_URL` (disc catalog,
+  `link-source`, `PUT /api/rips/{job_id}`) sends the same header. TMDB and
+  LocalAI never receive it.
+
+Generate a token and put the **same value** in this service's `.env` and in
+the my-media-manager host's `.env`:
+
+```bash
+openssl rand -hex 32
+```
+
+Then restart both (`docker compose up -d`). When the token is unset or empty
+the service runs open, as it did before the token existed, and logs a
+`service_token_not_set` warning at startup.
+
+The built-in UI does not send a token, so with the token set it is not
+usable from a browser; use my-media-manager's disc-ripper page instead.
+
+CORS is closed by default: no other origin may call the API from a browser
+unless `CORS_ALLOWED_ORIGINS` lists it. my-media-manager calls the ripper
+server-side, so it needs no entry.
 
 ### docker compose only
 
@@ -108,8 +141,10 @@ Logging (`backend/homelab_logging/config.py`): `HOST_ID`, `LOG_PROJECT`,
 
 ## API overview
 
-No authentication — run it on a trusted network only. Full reference in
-[docs/API.md](docs/API.md).
+With `RIPPER_SERVICE_TOKEN` set, every endpoint except `GET /health` needs
+`Authorization: Bearer <token>` (see [Service token](#service-token));
+without it there is no authentication, so run it on a trusted network only.
+Full reference in [docs/API.md](docs/API.md).
 
 | Area | Endpoints |
 |---|---|
@@ -133,6 +168,8 @@ start jobs. The two meet in two places:
    `catalog_disc_id` calls my-media-manager's
    `POST /api/catalog/link-source` after delivery. This is best-effort: if
    my-media-manager is down, the rip still completes.
+3. **The service token.** Set the same `RIPPER_SERVICE_TOKEN` on both hosts
+   so each side accepts the other's calls (see [Service token](#service-token)).
 
 ## Development and tests
 

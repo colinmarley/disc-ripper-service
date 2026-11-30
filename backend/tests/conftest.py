@@ -20,6 +20,11 @@ os.environ.setdefault("REQUIRE_CATALOG_DISC", "false")
 # runs; the free-space tests set the minimums themselves.
 os.environ.setdefault("RIP_MIN_FREE_GB_DVD", "0")
 os.environ.setdefault("RIP_MIN_FREE_GB_BLURAY", "0")
+# Tests run open unless they set a token themselves (tests/test_service_token.py).
+# Forced, not defaulted, so a token in the shell or a local .env cannot turn
+# every other test into a 401.
+os.environ["RIPPER_SERVICE_TOKEN"] = ""
+os.environ["CORS_ALLOWED_ORIGINS"] = ""
 
 import pytest
 from sqlalchemy import delete

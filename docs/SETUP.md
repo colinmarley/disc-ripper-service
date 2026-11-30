@@ -44,6 +44,10 @@ dependencies; everything else is self-contained in the image.
 See the configuration table in the [root README](../README.md#configuration)
 and [`.env.example`](../.env.example).
 
+Set `RIPPER_SERVICE_TOKEN` (generate it with `openssl rand -hex 32`) and put
+the same value in the my-media-manager host's `.env`; see
+[Service token](../README.md#service-token).
+
 ## Prerequisites for AI failure analysis
 
 An OpenAI-compatible chat-completions endpoint (LocalAI, Ollama's `/v1`,

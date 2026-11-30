@@ -1,8 +1,22 @@
 # API Reference
 
-Base URL: `http://<host>:8083` (default port 8083). No authentication —
-run it only on a trusted LAN, same trust model as its
-caller (my-media-manager's disc-ripper admin page).
+Base URL: `http://<host>:8083` (default port 8083).
+
+## Authentication
+
+When `RIPPER_SERVICE_TOKEN` is set, every request except `GET /health` must
+send `Authorization: Bearer <token>`. A missing or wrong token gets:
+
+```
+401 {"detail": "Missing or invalid service token"}
+```
+
+This covers every path the service serves, including `/`, `/docs`,
+`/openapi.json`, the SSE log stream and file downloads. With the token unset
+or empty there is no authentication (a warning is logged at startup); run it
+only on a trusted LAN then. Calls this service makes to
+`MEDIA_MANAGER_API_URL` carry the same header when the token is set. See the
+[README](../README.md#service-token) for setup.
 
 ## Disc (`/disc`)
 
@@ -140,5 +154,5 @@ Returns `503` if `TMDB_API_KEY` isn't configured, `502` if the upstream TMDB req
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/health` | `{"status": "ok"}` |
-| GET | `/` | The plain-JS static UI (`backend/static/index.html`) |
+| GET | `/health` | `{"status": "ok"}`. Never needs the token |
+| GET | `/` | The plain-JS static UI (`backend/static/index.html`). Needs the token when one is set, and the page itself sends none |
