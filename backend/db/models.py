@@ -1,6 +1,6 @@
 from datetime import datetime
 from typing import Optional
-from sqlalchemy import String, Integer, BigInteger, Float, DateTime, Text, JSON, ForeignKey
+from sqlalchemy import String, Integer, BigInteger, Boolean, Float, DateTime, Text, JSON, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
 from db.database import Base
 
@@ -59,6 +59,12 @@ class RipJob(Base):
     rip_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     rip_finished_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # When delivery last began: a failed job with this set failed in delivery,
+    # so its rip may still be complete in the rip folder.
+    delivery_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    # Set on a queued job that skips the rip and only (re)runs delivery: one
+    # interrupted by a restart, or a retry of a failed delivery.
+    resume_delivery: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True, default=False)
     # Durable copy of the delivered manifest (on the ripper's own volume).
     manifest_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Push of the rip record to my-media-manager: None | pending | synced | failed

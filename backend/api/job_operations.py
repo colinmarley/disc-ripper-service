@@ -199,12 +199,19 @@ async def start_job(req: StartJobRequest):
 
 @router.post("/{job_id}/retry")
 async def retry_job(job_id: str):
-    """Clone a failed or cancelled job's config into a new queued job."""
+    """Retry a failed or cancelled job.
+
+    A job that failed during delivery, with its rip still in the rip folder,
+    is queued again (same id) to run delivery only. Any other job's config is
+    cloned into a new queued job that rips the disc again.
+    """
     original = job_manager.get_job(job_id)
     if not original:
         raise HTTPException(status_code=404, detail="Job not found")
     if original.status not in ("failed", "cancelled"):
         raise HTTPException(status_code=400, detail="Can only retry failed or cancelled jobs")
+    if job_manager.redeliverable(job_id):
+        return _job_dict(job_manager.requeue_delivery(job_id))
 
     new_job = job_manager.create_job({
         "disc_type": original.disc_type,
