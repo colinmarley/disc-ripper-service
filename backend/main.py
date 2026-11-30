@@ -13,6 +13,7 @@ from api.tmdb_operations import router as tmdb_router
 from config.settings import settings
 from db.database import Base, engine
 from services.job_manager import job_manager
+from service_auth import ServiceTokenMiddleware
 from homelab_logging import setup_logging, get_logger, CorrelationMiddleware
 from homelab_logging.config import LoggingConfig
 
@@ -69,8 +70,24 @@ def _migrate_db():
         conn.commit()
 
 
+def _warn_if_no_service_token() -> bool:
+    """Log one warning when RIPPER_SERVICE_TOKEN is unset. True if it warned."""
+    if settings.service_token:
+        return False
+    logger.warning(
+        "service_token_not_set",
+        message=(
+            "RIPPER_SERVICE_TOKEN is not set: every route is open to anyone who "
+            "can reach this port, and calls to my-media-manager carry no token. "
+            "Set the same value here and in the my-media-manager host's .env."
+        ),
+    )
+    return True
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _warn_if_no_service_token()
     Base.metadata.create_all(bind=engine)
     _migrate_db()
     recovered = job_manager.recover_stale_jobs()
@@ -93,9 +110,18 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Disc Ripper Service", version="1.0.0", lifespan=lifespan)
 
+# Middleware added later wraps the ones added earlier, so a request passes
+# Correlation -> CORS -> ServiceToken -> routes. The token check is innermost so
+# CORS preflights are answered (and 401s carry CORS headers) for allowed origins.
+
+# Every path except /health needs RIPPER_SERVICE_TOKEN when it is set.
+app.add_middleware(ServiceTokenMiddleware)
+
+# No cross-origin browser access unless CORS_ALLOWED_ORIGINS names an origin.
+# my-media-manager reaches this API server-side; the page at / is same-origin.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=settings.cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )

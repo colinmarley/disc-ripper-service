@@ -77,6 +77,26 @@ class Settings(BaseSettings):
     tmdb_api_key: str = Field(default="", validation_alias="TMDB_API_KEY")
     tmdb_base_url: str = Field(default="https://api.themoviedb.org/3", validation_alias="TMDB_BASE_URL")
 
+    # Shared secret between this service and my-media-manager, used both ways:
+    # every inbound request except GET /health must carry
+    # `Authorization: Bearer <token>`, and every call to MEDIA_MANAGER_API_URL
+    # sends it. Empty leaves the service open (a warning is logged at startup).
+    ripper_service_token: str = Field(default="", validation_alias="RIPPER_SERVICE_TOKEN")
+
+    # Comma-separated origins allowed to call this API from a browser on
+    # another origin. Empty (the default) allows none; the built-in page at /
+    # is same-origin and needs no entry.
+    cors_allowed_origins: str = Field(default="", validation_alias="CORS_ALLOWED_ORIGINS")
+
+    @property
+    def service_token(self) -> str:
+        """The shared token with surrounding whitespace removed ("" when unset)."""
+        return (self.ripper_service_token or "").strip()
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [o.strip() for o in self.cors_allowed_origins.split(",") if o.strip()]
+
     class Config:
         env_file = ".env"
 
