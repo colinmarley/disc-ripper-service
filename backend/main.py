@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from api.disc_operations import router as disc_router
 from api.job_operations import router as job_router
+from api.naming_operations import router as naming_router
 from api.tmdb_operations import router as tmdb_router
 from config.settings import settings
 from db.database import Base, engine
@@ -131,6 +132,7 @@ app.add_middleware(CorrelationMiddleware)
 app.include_router(disc_router)
 app.include_router(job_router)
 app.include_router(tmdb_router)
+app.include_router(naming_router)
 
 
 @app.get("/")

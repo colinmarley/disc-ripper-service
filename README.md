@@ -19,7 +19,8 @@ client can drive it; interactive docs at `/docs`).
 - Queued rip jobs (one at a time) with live log streaming over SSE
 - Movie / TV naming, including `[imdbid-tt…]` folder tags and extras
   suffixes (`-trailer`, `-featurette`, …) — see
-  [docs/NAMING_CONVENTIONS.md](docs/NAMING_CONVENTIONS.md)
+  [docs/NAMING_CONVENTIONS.md](docs/NAMING_CONVENTIONS.md); clients ask
+  `POST /naming/preview` for the names before a rip instead of copying the rules
 - Delivery to an ingest folder (e.g. one Jellyfin or my-media-manager watches)
 - Retry / cancel (MakeMKV is stopped, and killed if it does not exit), a
   per-title rip time-out, streaming and rename of delivered files
@@ -149,6 +150,7 @@ Full reference in [docs/API.md](docs/API.md).
 | Disc | `GET /disc/info` (scan), `GET /disc/status` |
 | Jobs | `POST /jobs/start`, `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/retry`, `POST /jobs/{id}/stop`, `GET /jobs/{id}/log` (SSE) |
 | Files | `GET /jobs/{id}/files/{n}/stream`, `PATCH /jobs/{id}/files/{n}` (rename) |
+| Naming | `POST /naming/preview` (the names a start-job body would deliver), `GET /naming/extras-types` |
 | Analysis | `POST /jobs/{id}/analyze`, `GET /jobs/{id}/analysis` |
 | TMDB proxy | `GET /tmdb/search`, `GET /tmdb/{media_type}/{id}`, `GET /tmdb/show/{id}/season/{n}` |
 | Misc | `GET /health`, `GET /` (service name, version, pointers to `/health` and `/docs`) |

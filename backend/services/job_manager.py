@@ -109,6 +109,22 @@ CONTENT_TYPE_SUFFIX: dict[str, str] = {
     "other": "other",
 }
 
+# What each extras category is called in a pick list (GET /naming/extras-types),
+# in the order CONTENT_TYPE_SUFFIX lists them.
+CONTENT_TYPE_LABELS: dict[str, str] = {
+    "behind_the_scenes": "Behind the Scenes",
+    "deleted_scene": "Deleted Scene",
+    "interview": "Interview",
+    "featurette": "Featurette",
+    "trailer": "Trailer",
+    "scene": "Scene",
+    "sample": "Sample",
+    "short": "Short",
+    "clip": "Clip",
+    "blooper": "Blooper",
+    "other": "Other",
+}
+
 
 def _build_dest_name(
     media_type: str,
@@ -417,6 +433,80 @@ def _unique_dest_name(dest_dir: Path, name: str, taken: set[str]) -> str:
         n += 1
 
 
+# ── Planning names (the rip job and the naming preview both use these) ──────
+
+def job_from_request(data: dict) -> RipJob:
+    """A RipJob for a start-job request, not yet stored: the declared
+    ``titles`` filled into ``episode_map`` / ``title_content_types`` the way
+    every job gets them."""
+    declarations = data.get("titles") or data.get("title_declarations") or None
+    episode_map = data.get("episode_map")
+    title_content_types = data.get("title_content_types")
+    if declarations:
+        derived_eps, derived_types = manifest_service.derive_legacy_maps(declarations)
+        if not episode_map:
+            episode_map = derived_eps or None
+        if not title_content_types:
+            title_content_types = derived_types or None
+    return RipJob(
+        id=str(uuid4()),
+        disc_type=data["disc_type"],
+        media_type=data["media_type"],
+        title=data["title"],
+        year=data["year"],
+        imdb_id=data.get("imdb_id"),
+        tmdb_id=data.get("tmdb_id"),
+        season=data.get("season"),
+        mkv_title_indices=data.get("mkv_title_indices", [0]),
+        episode_map=episode_map,
+        catalog_disc_id=data.get("catalog_disc_id"),
+        title_content_types=title_content_types,
+        title_declarations=declarations,
+    )
+
+
+def destination_dir(job: RipJob) -> Path:
+    """The ingest folder a job delivers into: the title's folder, and its
+    season folder for a show."""
+    dest_dir = Path(settings.ingest_root) / _ingest_folder_name(job)
+    if job.media_type == "show" and job.season is not None:
+        dest_dir = dest_dir / f"Season {job.season:02d}"
+    return dest_dir
+
+
+def extras_type_of(declarations: dict[int, dict], title_index: int) -> Optional[str]:
+    """The extras category a title was declared as, or None for a main title."""
+    content_type = declarations.get(title_index, {}).get("content_type")
+    return content_type if content_type in CONTENT_TYPE_SUFFIX else None
+
+
+def plan_file_names(job: RipJob, title_indices: list[int], dest_dir: Path) -> list[str]:
+    """The delivered file name of each file, in order; ``title_indices`` holds
+    the disc title each file came from (a title that made two files is listed
+    twice). A name already in ``dest_dir`` gets a ' - Copy N' variant."""
+    declarations = manifest_service.declarations_for(job)
+    episode_map = job.episode_map or {}
+    kinds = [extras_type_of(declarations, idx) for idx in title_indices]
+    main_count = sum(1 for kind in kinds if kind is None)
+    content_type_counts: dict[str, int] = {}
+    taken: set[str] = set()
+    names: list[str] = []
+    position = 0
+    for idx, content_type in zip(title_indices, kinds):
+        name = _build_dest_name(
+            job.media_type, job.title, job.year,
+            position if content_type is None else 0, main_count, str(idx), episode_map, job.season or 1,
+            content_type=content_type,
+            content_type_counts=content_type_counts,
+        )
+        if content_type is None:
+            position += 1
+        name = _unique_dest_name(dest_dir, name, taken)
+        taken.add(name.lower())
+        names.append(name)
+    return names
+
+
 # ── Resuming a delivery ─────────────────────────────────────────────────────
 #
 # Each ripped file's RipTitle row records where it came from (rip_path), where
@@ -663,31 +753,7 @@ class JobManager:
     # ------------------------------------------------------------------
 
     def create_job(self, data: dict) -> RipJob:
-        declarations = data.get("titles") or data.get("title_declarations") or None
-        episode_map = data.get("episode_map")
-        title_content_types = data.get("title_content_types")
-        if declarations:
-            derived_eps, derived_types = manifest_service.derive_legacy_maps(declarations)
-            if not episode_map:
-                episode_map = derived_eps or None
-            if not title_content_types:
-                title_content_types = derived_types or None
-
-        job = RipJob(
-            id=str(uuid4()),
-            disc_type=data["disc_type"],
-            media_type=data["media_type"],
-            title=data["title"],
-            year=data["year"],
-            imdb_id=data.get("imdb_id"),
-            tmdb_id=data.get("tmdb_id"),
-            season=data.get("season"),
-            mkv_title_indices=data.get("mkv_title_indices", [0]),
-            episode_map=episode_map,
-            catalog_disc_id=data.get("catalog_disc_id"),
-            title_content_types=title_content_types,
-            title_declarations=declarations,
-        )
+        job = job_from_request(data)
         with SessionLocal() as db:
             # Tie the job to the scan it was configured from. An older UI
             # sends no scan_id, so fall back to the most recent scan; the rip
@@ -1180,30 +1246,8 @@ class JobManager:
         Names come from what each row's own title index was declared to be —
         never from the file's position in a directory listing.
         """
-        declarations = manifest_service.declarations_for(job)
-        episode_map = job.episode_map or {}
-
-        def extras_type(row: RipTitle) -> Optional[str]:
-            content_type = declarations.get(row.title_index, {}).get("content_type")
-            return content_type if content_type in CONTENT_TYPE_SUFFIX else None
-
-        main_rows = [r for r in rows if extras_type(r) is None]
-        content_type_counts: dict[str, int] = {}
-        taken: set[str] = set()
-        planned: dict[int, Path] = {}
-        for row in rows:
-            content_type = extras_type(row)
-            position = main_rows.index(row) if content_type is None else 0
-            name = _build_dest_name(
-                job.media_type, job.title, job.year,
-                position, len(main_rows), str(row.title_index), episode_map, job.season or 1,
-                content_type=content_type,
-                content_type_counts=content_type_counts,
-            )
-            name = _unique_dest_name(dest_dir, name, taken)
-            taken.add(name.lower())
-            planned[row.id] = dest_dir / name
-        return planned
+        names = plan_file_names(job, [row.title_index for row in rows], dest_dir)
+        return {row.id: dest_dir / name for row, name in zip(rows, names)}
 
     async def _crop_letterbox(self, path: Path, probe: Optional[dict], log) -> Optional[str]:
         """Crop bars burned into a letterboxed 4:3 DVD title, in place. Returns the
@@ -1250,10 +1294,8 @@ class JobManager:
         self._delivery_begun.add(job_id)
         # Cleared only now: a restart from here on finds the job "delivering".
         self._update_field(job_id, delivery_started_at=datetime.utcnow(), resume_delivery=False)
+        dest_dir = destination_dir(job)
         title_dir = Path(settings.ingest_root) / _ingest_folder_name(job)
-        dest_dir = title_dir
-        if job.media_type == "show" and job.season is not None:
-            dest_dir = dest_dir / f"Season {job.season:02d}"
 
         await log(f"[deliver] Destination: {dest_dir}")
 
