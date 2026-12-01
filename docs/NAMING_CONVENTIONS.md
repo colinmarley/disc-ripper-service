@@ -10,6 +10,12 @@ category). If working locally, both repos are normally checked out as
 siblings (`../my-media-manager/docs/architecture/NAMING_CONVENTIONS.md`
 relative to this repo's root).
 
+This service is the one place the delivered names are worked out. A
+client that wants to show them before a rip asks `POST /naming/preview`
+(and `GET /naming/extras-types` for the categories), which call the same
+functions as delivery (`job_from_request`, `destination_dir`,
+`plan_file_names`); see [API.md](./API.md#naming-naming).
+
 ## Delivery folder (`_ingest_folder_name`, `backend/services/job_manager.py`)
 
 ```

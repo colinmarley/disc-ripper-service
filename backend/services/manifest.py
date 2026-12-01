@@ -155,7 +155,11 @@ def derive_legacy_maps(titles: list[dict]) -> tuple[dict[str, str], dict[str, st
         content_type = decl.get("content_type")
         if content_type and content_type not in ("main_feature", "episode"):
             content_types[key] = content_type
-            continue
+            # A special feature is named like an episode, by its custom name
+            # ("Show SpecialFeature001.mkv"); an extras category is named by
+            # its suffix instead and takes no episode code.
+            if content_type != "special_feature":
+                continue
         code = episode_code(decl)
         if code:
             episode_map[key] = code

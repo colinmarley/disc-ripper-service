@@ -95,6 +95,38 @@ slug (see [NAMING_CONVENTIONS.md](./NAMING_CONVENTIONS.md)) — that title
 gets routed to a suffix-based filename instead of normal movie/episode
 naming, taking priority over `episode_map` for the same index.
 
+## Naming (`/naming`)
+
+The names a job will deliver under, worked out by the same functions
+delivery uses, so a client never needs its own copy of the rules.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/naming/preview` | The folder and file names a job started with this body would deliver. Takes the [Start Job request body](#start-job-request-body) (`disc_type` may be left out; it changes no name). Creates no job. `400` for a bad `media_type` or an empty `mkv_title_indices` |
+| GET | `/naming/extras-types` | The extras categories, in pick-list order: `[{"value": "trailer", "label": "Trailer", "suffix": "trailer"}, …]` |
+
+Preview response:
+
+```json
+{
+  "folder": "Firefly (2002) [imdbid-tt0303461]",
+  "season_folder": "Season 01",
+  "files": [
+    {"title_index": 0, "name": "Firefly S01E01-E02 - Serenity.mkv", "content_type": "episode", "is_extra": false},
+    {"title_index": 4, "name": "Firefly (2002)-trailer.mkv", "content_type": "trailer", "is_extra": true}
+  ],
+  "problems": []
+}
+```
+
+`files` has one entry per selected title, in rip order. A name already in
+the ingest folder comes back as its ` - Copy N` variant, as delivery would
+name it. `season_folder` is `null` for a movie (or a show without a
+season). `problems` holds what `POST /jobs/start` would reject the names
+for (a title with no usable characters, a malformed `imdb_id`); the names
+are still worked out. What only the rip can tell (a title that makes two
+files, or one that fails to rip) can still change the names.
+
 ## Catalog disc requirement
 
 With `REQUIRE_CATALOG_DISC=true` (the default) `POST /jobs/start` answers:
