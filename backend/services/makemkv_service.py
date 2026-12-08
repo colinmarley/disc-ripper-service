@@ -417,6 +417,12 @@ def scan_summary(scan) -> dict:
     }
 
 
+UNREADABLE_DISC_MESSAGE = (
+    "There is a disc in the drive, but it can't be read (the drive reported a medium error). "
+    "This is usually a scratched or dirty disc: wipe it from the centre outward and scan again. "
+    "If a disc that ripped fine before fails the same way, the drive's lens needs cleaning."
+)
+
 _scan_lock = asyncio.Lock()
 # How long makemkvcon gets to exit after SIGTERM before it is killed.
 STOP_GRACE_SECONDS = 10
@@ -496,6 +502,11 @@ async def scan_disc(min_length: Optional[int] = None) -> dict[str, Any]:
             if line.strip() and not line.startswith(("DRV:", "PRGT:", "PRGC:", "PRGV:"))
         ]
         detail = " | ".join(detail_lines[-5:]) if detail_lines else ""
+        if any("MEDIUM ERROR" in line.upper() for line in detail_lines):
+            # The drive has a disc but cannot read it (a "medium error", e.g.
+            # L-EC uncorrectable). Saying "is a disc inserted?" sends people the
+            # wrong way.
+            return {"error": UNREADABLE_DISC_MESSAGE, "titles": []}
         msg = "No titles found — is a disc inserted?"
         if detail:
             msg += f"  (makemkvcon: {detail})"
